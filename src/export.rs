@@ -99,6 +99,21 @@ pub fn is_video(path: &Path) -> bool {
     VIDEO_EXTS.contains(&ext(path).as_str())
 }
 
+/// A video or an animated GIF/WebP: something with frames, rather than one photo.
+pub fn is_clip_file(path: &Path) -> bool {
+    use image::AnimationDecoder;
+    if is_video(path) {
+        return true;
+    }
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    let r = std::io::BufReader::new(f);
+    match ext(path).as_str() {
+        "gif" => image::codecs::gif::GifDecoder::new(r).is_ok_and(|d| d.into_frames().take(2).count() == 2),
+        "webp" => image::codecs::webp::WebPDecoder::new(r).is_ok_and(|d| d.has_animation()),
+        _ => false,
+    }
+}
+
 /// ffmpeg or ffprobe: next to the program (or in an `ffmpeg` folder there), else on PATH.
 pub fn tool(name: &str) -> Option<PathBuf> {
     let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -366,7 +381,9 @@ impl Sink {
                 cmd.args(["-r", &format!("{fps}"), "-i", "-"]);
                 if let Some((src, start, len)) = audio {
                     cmd.args(["-ss", &format!("{start:.3}"), "-t", &format!("{len:.3}"), "-i"]).arg(src);
-                    cmd.args(["-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-b:a", "192k", "-shortest"]);
+                    // The sound is cut to the same span; no -shortest, which would stop ffmpeg (and
+                    // break the pipe) if rounding gives the video a last frame past the sound.
+                    cmd.args(["-map", "0:v", "-map", "1:a?", "-c:a", "aac", "-b:a", "192k"]);
                 }
                 cmd.args(["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]).arg(output);
                 let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("running ffmpeg")?;
@@ -426,8 +443,16 @@ fn out_size(info: &Info, width: Option<u32>) -> (u32, u32) {
     (w, h)
 }
 
-/// Makes the video. `progress(done, total)` after each frame; stops (and deletes the
-/// output) if `cancel` is set.
+/// What `progress` gets after each frame: how far along, and the frame (RGBA).
+pub struct Progress<'a> {
+    pub done: usize,
+    pub total: usize,
+    pub frame: &'a [u8],
+    pub size: (u32, u32),
+}
+
+/// Makes the video, calling `progress` after each frame; stops (and deletes the output) if
+/// `cancel` is set.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     input: &Path,
@@ -436,7 +461,7 @@ pub fn run(
     predictor: &mut Option<Predictor>,
     model: Option<&Path>,
     accel: Option<Accelerator>,
-    progress: &dyn Fn(usize, usize),
+    progress: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<()> {
     let r = run_inner(input, output, opts, predictor, model, accel, progress, cancel);
@@ -454,7 +479,7 @@ fn run_inner(
     predictor: &mut Option<Predictor>,
     model: Option<&Path>,
     accel: Option<Accelerator>,
-    progress: &dyn Fn(usize, usize),
+    progress: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<()> {
     let info = probe(input)?;
@@ -485,8 +510,9 @@ fn run_inner(
             let phase = tau * cycles * i as f32 / n as f32;
             let view = cam.animated(opts.motion, phase, opts.amount).view(size, scene.image_size, scene.focal_px, 1.0);
             off.renderer.set_order(&off.queue, &sort::sort(&positions, view.position, view.forward));
-            sink.write(off.render(&view, &d)?, size)?;
-            progress(i + 1, n);
+            let frame = off.render(&view, &d)?;
+            progress(Progress { done: i + 1, total: n, frame: &frame, size });
+            sink.write(frame, size)?;
         }
         return sink.finish();
     }
@@ -543,12 +569,12 @@ fn run_inner(
         let positions: Vec<[f32; 3]> = scene.splats.iter().map(|s| s.pos).collect();
         let order = sort::sort(&positions, view.position, view.forward);
         off.renderer.replace_scene(&off.device, &off.queue, &scene.splats, &order);
-        sink.write(off.render(&view, &draw(&scene))?, size)?;
+        let frame = off.render(&view, &draw(&scene))?;
         i += 1;
-        progress(i, total.max(i));
-        if i >= total + 2 {
-            // Rounding at the ends gives a frame either way; more means something's off.
-            log::warn!("stopping at {i} frames (expected {total})");
+        progress(Progress { done: i, total, frame: &frame, size });
+        sink.write(frame, size)?;
+        if i >= total {
+            // ffmpeg's resampling can add a frame or two past the end: they're past `end`.
             break;
         }
     }

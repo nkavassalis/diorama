@@ -1,38 +1,59 @@
 # Diorama
 
-Drop in a photo and get a 3D scene you can tilt, orbit and move through.
+Drop in a photo and get a 3D scene you can tilt, orbit and move through. Or drop in a video
+and get it back with the camera gliding through every frame.
 
-> **For non-commercial research use only.** Diorama's own code is open source (MIT or
-> Apache-2.0), but the 3D scenes come from Apple's SHARP model, whose license allows
-> non-commercial scientific research only: not commercial use, products or services. Using
-> Diorama means using the model under that license. Diorama isn't made or endorsed by Apple.
+> **This is a fun research project, not a product.** It's a weekend-style experiment in
+> running a state-of-the-art research model natively on a home GPU: no support, no
+> guarantees, rough edges included. Diorama's own code is open source (MIT or Apache-2.0),
+> but the 3D comes from Apple's SHARP model, whose license allows **non-commercial
+> scientific research only**: not commercial use, products or services. Using Diorama means
+> using the model under that license. Diorama isn't made or endorsed by Apple.
 
-Diorama runs Apple's [SHARP](https://github.com/apple-aiml-research/ml-sharp) model, which
-turns one photo into about 1.2 million 3D Gaussians in a single pass. It then draws them in
-real time with a small Gaussian-splat renderer. It's a native Rust app: ONNX Runtime for the
-model (DirectML on any DirectX 12 GPU, CUDA or TensorRT on NVIDIA, or the CPU) and wgpu for
-drawing.
+## What it is
+
+Apple's [SHARP](https://github.com/apple-aiml-research/ml-sharp) model turns one photo into
+about 1.2 million 3D Gaussians in a single pass. Diorama is a small native Rust app around
+it: ONNX Runtime runs the model (DirectML on any DirectX 12 GPU, CUDA or TensorRT on NVIDIA,
+or the CPU), and a little Gaussian-splat renderer in wgpu draws the result in real time.
 
 On an RTX 5070 Ti, a photo becomes a scene in about half a second, and a frame draws in about
 2 ms at 1080p.
 
+What it's for: poking at what single-image 3D can and can't do, learning how Gaussian
+splatting works, and making fun little parallax videos of your own photos for research and
+personal experiments.
+
+What it isn't: a polished tool, or a way to use SHARP commercially. SHARP only sees what's in
+the photo, so move the camera far and the scene falls apart; that's the model's limit, and
+part of what's interesting about it.
+
 ## Using it
 
-- Drop a photo (JPEG, PNG, WebP, TIFF, BMP) on the window, or use **Open…**. A 3DGS `.ply`
-  opens too. The first time, Diorama offers to download the model (below).
+The window starts with two choices: **Open a photo** or **Make a video**. You can also drop
+a file anywhere on the window: a photo opens as a 3D scene, a video or animated GIF opens
+the video maker.
+
+### Photos
+
+- Photos can be JPEG, PNG, WebP, TIFF or BMP. A 3DGS `.ply` opens too. The first time,
+  Diorama offers to download the model (see *The model*).
 - **Drag** to tilt and orbit. **Right- or middle-drag** to pan. **Scroll** to move in and
-  out. **Ctrl+scroll** to zoom the lens. **Double-click** resets the view.
-- **Motion** animates the camera, on a loop: *Side to side* (slides left and right, the
-  classic 3D-photo look), *Swing* (orbits left and right), *Circle*, or *Push in*. Set its
-  speed and amount under **Settings**.
-- **Save .ply…** writes the Gaussians as a standard 3DGS file (other splat viewers open it).
-- **Export video…** makes a video with the camera moving (below).
+  out. **Ctrl+scroll** to zoom the lens. **Double-click** (or **Reset view**) resets.
+- **Motion** animates the camera, on a loop:
+  - *Side to side* slides left and right (the classic 3D-photo look).
+  - *Swing* orbits left and right.
+  - *Circle*.
+  - *Push in*.
+- **Save .ply…** writes the Gaussians as a standard 3DGS file, which other splat viewers
+  open.
 
-SHARP only sees what the photo shows, so by default the camera stays near where the photo was
-taken: up to 20° left or right (12° up or down), and not too far in, out or sideways.
-**Settings** has:
+The **Settings** panel on the right can be hidden with its **»** button or the **⚙
+Settings** toggle, or resized by dragging its edge. It has:
 
-- **Stay near the photo's viewpoint** and **max tilt** (5–45°). Untick it to fly anywhere.
+- **Stay near the photo's viewpoint** and **max tilt** (5–45°). By default the camera stays
+  within 20° left or right (12° up or down) of where the photo was taken. Untick it to fly
+  anywhere and see where the scene breaks down.
 - **Hide what the photo didn't see**: leaves out the smeared splats past the photo's edges.
 - **Background** colour.
 - **Motion** style, speed and amount.
@@ -42,18 +63,33 @@ taken: up to 20° left or right (12° up or down), and not too far in, out or si
 
 Settings are remembered.
 
-## Exporting video
+### Making a video
 
-**Export video…** renders the camera motion to an MP4 or GIF:
+**Make a video…** renders the camera motion to an MP4 or GIF.
 
-- From a **photo** (or `.ply`): one scene, with the camera looping. The length is rounded to
-  whole cycles of the motion, so the video loops cleanly. This takes seconds.
-- From a **video** (MP4, MOV, MKV, WebM…) or an **animated GIF/WebP**: every frame goes
-  through SHARP, and the camera moves across the whole clip. This isn't real time: about
-  0.6 s a frame on an RTX 5070 Ti, so a 10-second 30 fps clip takes about 3 minutes.
-  **Trim** sets the start and end, with a preview of the frame at each, so only the part
-  you want gets processed. You can also process at fewer frames a second. MP4 output
-  keeps the clip's sound.
+- **From a photo** (or `.ply`): one scene, with the camera looping. The length is rounded
+  to whole cycles of the motion, so the video loops cleanly. This takes seconds.
+- **From a video** (MP4, MOV, MKV, WebM…) or an **animated GIF/WebP**: every frame goes
+  through SHARP, and the camera moves across the whole clip. This is slow, not real time:
+  about 0.6 s a frame on an RTX 5070 Ti, so a 10-second 30 fps clip takes about 3 minutes.
+
+For clips, the window plays the part you've picked on a loop. To trim:
+
+- Drag the handles on the timeline under the preview, or type times into the **Start** and
+  **End** fields. The first and last frames show beside them.
+- **Frame rate** can process fewer frames a second, which is quicker.
+
+While the video is being made, the preview shows the frames as they come out.
+
+**Sound**: MP4s made from a video keep its sound, cut to the same start and end. GIFs have
+no sound.
+
+**Phone videos** work:
+
+- Variable frame rate: the clip is resampled to a steady rate first.
+- Portrait video stored as landscape plus a rotation flag: the rotation is applied.
+- Sync: each frame lands where its timestamp says. The sound stays within half a frame of
+  the picture, with no drift.
 
 GIF works on its own. MP4 output and video input need [ffmpeg](https://ffmpeg.org): on the
 PATH, or `ffmpeg.exe` and `ffprobe.exe` next to `diorama.exe`.
@@ -61,19 +97,18 @@ PATH, or `ffmpeg.exe` and `ffprobe.exe` next to `diorama.exe`.
 Each frame is made on its own, so depth can wobble slightly from frame to frame. The camera
 keeps the first frame's distance, so the motion itself stays smooth.
 
-From the command line:
+### Command line
 
 ```sh
+diorama photo.jpg --motion side-to-side          # open a photo with the camera moving
 diorama export photo.jpg -o photo-3d.mp4 --motion side-to-side --seconds 5
 diorama export clip.mp4 -o clip-3d.mp4 --start 12.5 --end 18 --motion swing --speed 0.3
 diorama export clip.mp4 -o clip-3d.gif --width 480 --max-fps 12
+diorama --export clip.mp4                        # open the video window for a file
+diorama render photo.jpg --ply out.ply           # no window: make the scene, render views to PNG
 ```
 
-`diorama --export clip.mp4` opens the export window for a file.
-
-From the command line, `diorama photo.jpg --motion side-to-side` opens a photo with the
-camera moving. `diorama render photo.jpg --ply out.ply` makes the scene without a window and
-renders a few views to PNG (`--view yaw,pitch`, `--lens mm`, `--crop`).
+`render` also takes `--view yaw,pitch` (repeatable), `--lens mm` and `--crop`.
 
 ## The model
 
@@ -98,9 +133,14 @@ python tools/export_onnx.py --checkpoint sharp_2572gikvuh.pt --out fp32/sharp.on
 python tools/to_fp16.py fp32/sharp.onnx sharp.onnx
 ```
 
-This takes about 10 minutes on a CPU. The float16 model uses about 6 GB of GPU memory while it
-runs. The float32 one (`fp32/sharp.onnx`, which works too) needs about 11 GB and is about
-1.6x slower. Their results look the same.
+This takes about 10 minutes on a CPU.
+
+| Model | GPU memory while it runs | Speed |
+| --- | --- | --- |
+| float16 (`sharp.onnx`) | about 6 GB | baseline |
+| float32 (`fp32/sharp.onnx`, also works) | about 11 GB | about 1.6x slower |
+
+Their results look the same.
 
 ## GPUs
 
@@ -127,6 +167,12 @@ cargo build --release                                   # CPU only (any OS)
 $env:ORT_CUDA_VERSION="13"; cargo build --release --features cuda,tensorrt,directml   # Windows
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1                         # zip for release
 ```
+
+## Contributing
+
+It's a hobby project, so issues and pull requests are welcome, but replies may be slow and
+there's no roadmap. Please keep it in the spirit of the model's license: research and
+personal experiments, nothing commercial.
 
 ## License
 

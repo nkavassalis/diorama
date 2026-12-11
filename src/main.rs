@@ -158,7 +158,8 @@ fn main() -> std::process::ExitCode {
                 &mut predictor,
                 cli.model.as_deref(),
                 cli.accel,
-                &|done, total| {
+                &|p| {
+                    let (done, total) = (p.done, p.total);
                     if last.get().elapsed().as_secs_f32() > 2.0 || done == total {
                         last.set(Instant::now());
                         log::info!("frame {done}/{total} ({:.1}s)", t.elapsed().as_secs_f32());
