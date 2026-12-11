@@ -2,6 +2,8 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg_attr(not(any(windows, feature = "cuda")), allow(dead_code))] // only used with CUDA on Linux
+mod gpu_runtime;
 mod app;
 mod camera;
 mod export;
@@ -134,7 +136,7 @@ fn main() -> std::process::ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn")).init();
     let cli = Cli::parse();
     #[cfg(windows)]
-    add_gpu_runtime_to_path();
+    gpu_runtime::setup();
     let result = match cli.command {
         Some(Command::Render { ref input, ref out, width, ref views, ref ply, repeat, bench, lens, crop }) => {
             headless(&cli, input, out, width, views, ply.as_deref(), repeat, bench, lens, crop)
@@ -291,6 +293,12 @@ fn headless(cli: &Cli, input: &Path, out: &Path, width: u32, views: &[String], p
 // ---------------------------------------------------------------- window
 
 fn gui(cli: Cli) -> Result<()> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().all(|v| std::env::var_os(v).is_none()) {
+        anyhow::bail!(
+            "no display to open the window on (DISPLAY and WAYLAND_DISPLAY aren't set). Run it in a desktop session, or without a window: `diorama export …` makes videos and `diorama render …` makes the scene (see --help)"
+        );
+    }
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
         label: Some("diorama"),
@@ -312,30 +320,6 @@ fn gui(cli: Cli) -> Result<()> {
 /// Puts the NVIDIA DLLs that ONNX Runtime's CUDA/TensorRT providers need on PATH: from
 /// `DIORAMA_GPU_RUNTIME`, or a `gpu-runtime` folder next to the program, in the current
 /// folder or in the data folder (scripts/fetch-gpu-runtime.ps1 makes one).
-#[cfg(windows)]
-fn add_gpu_runtime_to_path() {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(d) = std::env::var_os("DIORAMA_GPU_RUNTIME") {
-        candidates.push(d.into());
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("gpu-runtime"));
-    }
-    candidates.push(PathBuf::from("gpu-runtime"));
-    candidates.push(infer::data_dir().join("gpu-runtime"));
-    let Some(dir) = candidates.into_iter().find(|d| d.join("cudart64_13.dll").exists()) else {
-        log::debug!("no gpu-runtime folder; relying on PATH for the NVIDIA DLLs");
-        return;
-    };
-    log::info!("using NVIDIA runtime from {}", dir.display());
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let joined = std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path))).unwrap_or(path);
-    // SAFETY: called at startup, before any other threads exist.
-    unsafe { std::env::set_var("PATH", joined) };
-}
-
 /// "yaw,pitch" in degrees.
 fn parse_angles(s: &str) -> Result<(f32, f32), String> {
     let (y, p) = s.split_once(',').ok_or("expected YAW,PITCH, e.g. 0,-8")?;

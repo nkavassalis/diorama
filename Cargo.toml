@@ -40,3 +40,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 3
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Loads the CUDA/cuDNN libraries from a gpu-runtime folder (see src/gpu_runtime.rs).
+libloading = "0.8"

@@ -104,7 +104,8 @@ no sound.
   the picture, with no drift.
 
 GIF works on its own. MP4 output and video input need [ffmpeg](https://ffmpeg.org): on the
-PATH, or `ffmpeg.exe` and `ffprobe.exe` next to `diorama.exe`.
+PATH, or `ffmpeg.exe` and `ffprobe.exe` next to `diorama.exe`. On Linux,
+`sudo apt install ffmpeg` (or your distribution's equivalent) does it.
 
 Each frame is made on its own, so depth can wobble slightly from frame to frame. The camera
 keeps the first frame's distance, so the motion itself stays smooth.
@@ -172,15 +173,37 @@ powershell -ExecutionPolicy Bypass -File fetch-gpu-runtime.ps1 -Dest "$env:LOCAL
 ```
 
 `--accel directml|cuda|tensorrt|cpu` picks one. TensorRT builds an engine on the first run,
-which takes a while, and caches it. Elsewhere (Linux, macOS) the model runs on the CPU for
-now, which takes a few minutes a photo.
+which takes a while, and caches it.
+
+On **Linux**, Diorama runs the model with CUDA on NVIDIA GPUs. It's been tried on a DGX
+Spark (ARM); x86-64 should work the same way, but hasn't been tried yet. It needs an NVIDIA driver for CUDA 13 (580 or newer) and cuDNN 9.
+The CUDA libraries come from the CUDA 13 toolkit in `/usr/local/cuda` if you have it. To
+get cuDNN (about 1 GB), and the CUDA libraries too if there's no toolkit, run this. It
+fetches NVIDIA's own packages from PyPI into `~/.local/share/diorama/gpu-runtime`, and
+installs nothing system-wide.
+
+```sh
+./fetch-gpu-runtime.sh
+```
+
+Without them, or on other GPUs, the model runs on the CPU, which takes a few minutes a
+photo. The drawing runs on any GPU through Vulkan.
+
+| Machine | A photo | A clip frame |
+| --- | --- | --- |
+| RTX 5070 Ti, Windows (DirectML) | about 0.5 s | about 0.6 s |
+| DGX Spark (GB10), Linux (CUDA) | about 1.35 s | about 1.5 s |
+
+macOS runs it on the CPU for now.
 
 ## Building
 
 ```sh
 cargo build --release                                   # CPU only (any OS)
+cargo build --release --features cuda                   # Linux, with CUDA
+scripts/package-linux.sh                                # Linux .tar.gz for release
 $env:ORT_CUDA_VERSION="13"; cargo build --release --features cuda,tensorrt,directml   # Windows
-powershell -ExecutionPolicy Bypass -File scripts\package.ps1                         # zip for release
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1                         # Windows zip for release
 ```
 
 ## Contributing

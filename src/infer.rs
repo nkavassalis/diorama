@@ -76,6 +76,9 @@ fn environment() -> Result<ort::environment::Environment> {
 impl Predictor {
     /// Opens the model on `want`, or (None) on the fastest accelerator that works.
     pub fn open(model: &Path, want: Option<Accelerator>, cache: &Path) -> Result<Predictor> {
+        // Linux: load the CUDA and cuDNN libraries where ONNX Runtime will find them.
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        crate::gpu_runtime::setup();
         let env = environment()?;
         let tries: Vec<Accelerator> = match want {
             Some(a) => vec![a],
