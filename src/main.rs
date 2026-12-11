@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use eframe::egui_wgpu;
 
-use camera::{Motion, OrbitCamera};
+use camera::{Direction, Motion, OrbitCamera, Pose};
 use gaussians::Scene;
 use infer::{Accelerator, Predictor};
 use render::DrawOptions;
@@ -84,6 +84,13 @@ enum Command {
         out: PathBuf,
         #[arg(long, default_value = "side-to-side")]
         motion: Motion,
+        /// Which way side-to-side and swing go (auto: along the frame's longer side).
+        #[arg(long, default_value = "auto")]
+        direction: Direction,
+        /// Start the camera turned YAW,PITCH degrees from straight on (e.g. 0,-8 looks down
+        /// from a little above); the motion goes around there.
+        #[arg(long, value_parser = parse_angles, allow_hyphen_values = true)]
+        angle: Option<(f32, f32)>,
         /// Cycles a second.
         #[arg(long, default_value_t = 0.2)]
         speed: f32,
@@ -133,9 +140,11 @@ fn main() -> std::process::ExitCode {
             headless(&cli, input, out, width, views, ply.as_deref(), repeat, bench, lens, crop)
         }
         Some(Command::FetchModel { accept_license }) => fetch_model(accept_license),
-        Some(Command::Export { ref input, ref out, motion, speed, amount, width, fps, seconds, start, end, max_fps, lens, no_crop }) => {
+        Some(Command::Export { ref input, ref out, motion, direction, angle, speed, amount, width, fps, seconds, start, end, max_fps, lens, no_crop }) => {
             let opts = export::Options {
                 motion,
+                direction,
+                pose: angle.map_or_else(Pose::default, |(y, p)| Pose::angled(y.to_radians(), p.to_radians())),
                 speed,
                 amount,
                 crop: !no_crop,
@@ -325,4 +334,10 @@ fn add_gpu_runtime_to_path() {
     let joined = std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&path))).unwrap_or(path);
     // SAFETY: called at startup, before any other threads exist.
     unsafe { std::env::set_var("PATH", joined) };
+}
+
+/// "yaw,pitch" in degrees.
+fn parse_angles(s: &str) -> Result<(f32, f32), String> {
+    let (y, p) = s.split_once(',').ok_or("expected YAW,PITCH, e.g. 0,-8")?;
+    Ok((y.trim().parse().map_err(|e| format!("yaw: {e}"))?, p.trim().parse().map_err(|e| format!("pitch: {e}"))?))
 }

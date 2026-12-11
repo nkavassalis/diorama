@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use eframe::egui_wgpu;
 
-use crate::camera::{self, Limits, Motion, OrbitCamera};
+use crate::camera::{self, Direction, Limits, Motion, OrbitCamera};
 use crate::gaussians::{Scene, srgb_to_linear};
 use crate::infer::{self, Accelerator, Predictor};
 use crate::render::{DrawOptions, SplatRenderer};
@@ -30,6 +30,8 @@ pub struct Settings {
     /// sRGB.
     pub background: [u8; 3],
     pub motion: Motion,
+    /// Which way Side to side and Swing go.
+    pub motion_direction: Direction,
     /// Cycles a second.
     pub motion_speed: f32,
     /// 0..1 of the motion's full range.
@@ -47,6 +49,7 @@ impl Default for Settings {
             crop: true,
             background: [10, 10, 12],
             motion: Motion::Off,
+            motion_direction: Direction::Auto,
             motion_speed: 0.2,
             motion_amount: 0.5,
             show_settings: true,
@@ -180,6 +183,8 @@ pub struct App {
     show_about: bool,
     show_license: bool,
     export: Option<ExportDialog>,
+    /// The video window is put away while the camera is set up in the main view.
+    export_hidden: bool,
     ctx: egui::Context,
 }
 
@@ -210,6 +215,7 @@ impl App {
             show_about: false,
             show_license: false,
             export: None,
+            export_hidden: false,
             ctx: cc.egui_ctx.clone(),
         };
         if let Some(f) = file {
@@ -336,9 +342,15 @@ impl App {
             {
                 self.open(p, None);
             }
-            if ui
+            if self.export.is_some() && self.export_hidden {
+                let back = egui::Button::new(egui::RichText::new("🎬 Back to Make a video").color(egui::Color32::WHITE)).fill(egui::Color32::from_rgb(40, 110, 200));
+                if ui.add(back).on_hover_text("Set the camera up here (drag, pan, zoom), then go back: the video starts from this view").clicked() {
+                    self.export_hidden = false;
+                }
+                ui.label(egui::RichText::new("Set up the camera, then go back").weak());
+            } else if ui
                 .button("🎬 Make a video…")
-                .on_hover_text("Render the camera moving through a photo, or through every frame of a video or GIF, to an MP4 or GIF")
+                .on_hover_text("Render the camera moving through a photo, or through every frame of a video or GIF, to an MP4 or GIF. With a photo open, it starts from the view you've set up here.")
                 .clicked()
             {
                 self.start_export(None);
@@ -408,6 +420,7 @@ impl App {
                 ui.selectable_value(&mut s.motion, m, m.label());
             }
         });
+        direction_combo(ui, "direction-panel", s.motion, &mut s.motion_direction, self.loaded.as_ref().map(|l| l.scene.image_size));
         ui.add_enabled_ui(s.motion != Motion::Off, |ui| {
             ui.add(egui::Slider::new(&mut s.motion_speed, 0.02..=1.0).logarithmic(true).text("speed").custom_formatter(|v, _| format!("{:.1} s a cycle", 1.0 / v)));
             ui.add(egui::Slider::new(&mut s.motion_amount, 0.05..=1.0).text("amount").fixed_decimals(2));
@@ -638,7 +651,7 @@ impl eframe::App for App {
             let mut cam = l.camera;
             if settings.motion != Motion::Off {
                 self.phase = (self.phase + dt * settings.motion_speed * std::f32::consts::TAU) % (std::f32::consts::TAU * 1000.0);
-                cam = cam.animated(settings.motion, self.phase, settings.motion_amount);
+                cam = cam.animated(settings.motion, self.phase, settings.motion_amount, settings.motion_direction.angle(l.scene.image_size));
                 ctx.request_repaint();
             }
             let scene = &l.scene;
@@ -726,6 +739,10 @@ struct ExportDialog {
     loop_tx: Sender<(u64, egui::ColorImage)>,
     loop_rx: Receiver<(u64, egui::ColorImage)>,
     loop_started: Instant,
+    /// Start from the main view's camera (else straight on).
+    use_view: bool,
+    /// For a clip: its first frame, saved to set the camera up on in the main view.
+    setup_frame: Option<PathBuf>,
     running: Option<Arc<AtomicBool>>,
     /// The latest frame made, while exporting.
     rendered: Option<egui::TextureHandle>,
@@ -762,6 +779,8 @@ impl ExportDialog {
             loop_tx,
             loop_rx,
             loop_started: Instant::now(),
+            use_view: true,
+            setup_frame: None,
             running: None,
             rendered: None,
             progress: (0, 0),
@@ -881,6 +900,11 @@ fn small_frame(rgba: &[u8], size: (u32, u32)) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
 }
 
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 fn fmt_time(t: f32) -> String {
     format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0)
 }
@@ -891,6 +915,26 @@ fn parse_time(s: &str) -> Option<f64> {
         Some((m, sec)) => Some(m.trim().parse::<f64>().ok()? * 60.0 + sec.trim().parse::<f64>().ok()?),
         None => s.trim().parse().ok(),
     }
+}
+
+/// Picks which way Side to side and Swing go; Auto says what it means for `size`.
+fn direction_combo(ui: &mut egui::Ui, id: &str, motion: Motion, direction: &mut Direction, size: Option<(u32, u32)>) {
+    let label = |d: Direction| match (d, size) {
+        (Direction::Auto, Some(sz)) => format!("Auto: {}", d.resolve(sz).label().to_lowercase()),
+        (Direction::Auto, None) => "Auto: along the longer side".to_string(),
+        _ => d.label().to_string(),
+    };
+    ui.add_enabled_ui(motion.has_direction(), |ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(label(*direction))
+            .show_ui(ui, |ui| {
+                for d in Direction::ALL {
+                    ui.selectable_value(direction, d, label(d));
+                }
+            })
+            .response
+            .on_hover_text("Which way Side to side and Swing go. Auto follows the frame: left and right for landscape, up and down for portrait.");
+    });
 }
 
 /// A time field: shows and takes m:ss.ss (or seconds).
@@ -1015,9 +1059,43 @@ impl App {
             d.stop_preview();
         }
         self.export = Some(ExportDialog::new(input, lens, &self.ctx));
+        self.export_hidden = false;
+    }
+
+    /// Puts the video window away and opens its photo (or a clip's first frame) in the main
+    /// view, to set the camera up on.
+    fn set_up_camera(&mut self) {
+        let Some(d) = &mut self.export else { return };
+        let Ok(info) = d.info.clone() else { return };
+        d.use_view = true;
+        let path = if info.is_clip() {
+            let stem = d.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+            let path = std::env::temp_dir().join(format!("{stem} (first frame).png"));
+            match export::thumbnail(&d.input, &info, d.start, (info.width, info.height)).map_err(anyhow::Error::from).and_then(|img| Ok(img.save(&path)?)) {
+                Ok(()) => {}
+                Err(e) => {
+                    self.status = format!("Couldn't get the first frame: {e:#}");
+                    return;
+                }
+            }
+            d.setup_frame = Some(path.clone());
+            path
+        } else {
+            d.input.clone()
+        };
+        if self.loaded.as_ref().is_none_or(|l| l.path != path) || info.is_clip() {
+            let lens = if info.is_clip() { None } else { d.lens };
+            self.open(path, lens);
+        }
+        self.export_hidden = true;
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
+        if self.export_hidden {
+            return;
+        }
+        let view_pose = self.loaded.as_ref().map(|l| l.camera.pose(self.zoom));
+        let mut setup = false;
         let Some(d) = &mut self.export else { return };
         while let Ok((i, img)) = d.thumb_rx.try_recv() {
             d.thumbs[i] = Some(ctx.load_texture(format!("export-thumb-{i}"), img, egui::TextureOptions::LINEAR));
@@ -1126,11 +1204,33 @@ impl App {
                         ui.set_width(270.0);
                         ui.add_enabled_ui(!running, |ui| {
                             ui.label(egui::RichText::new("Camera").strong());
+                            ui.horizontal(|ui| {
+                                ui.label("Start");
+                                if view_pose.is_some() {
+                                    ui.selectable_value(&mut d.use_view, true, "Main window's view");
+                                    ui.selectable_value(&mut d.use_view, false, "Straight on");
+                                } else {
+                                    ui.label(egui::RichText::new("straight on").weak());
+                                }
+                            });
+                            if let Some(p) = view_pose.filter(|_| d.use_view) {
+                                ui.label(egui::RichText::new(format!("{}; the motion goes around there.", capitalise(&p.describe()))).weak());
+                            }
+                            let what = if info.is_clip() { "the first frame" } else { "the photo" };
+                            if ui
+                                .button("🎯 Set up the camera…")
+                                .on_hover_text(format!("Opens {what} in the main window: drag, pan and zoom there (the motion plays live), then click Back to Make a video."))
+                                .clicked()
+                            {
+                                setup = true;
+                            }
+                            ui.add_space(4.0);
                             egui::ComboBox::from_id_salt("export-motion").width(150.0).selected_text(settings.motion.label()).show_ui(ui, |ui| {
                                 for m in Motion::ALL {
                                     ui.selectable_value(&mut settings.motion, m, m.label());
                                 }
                             });
+                            direction_combo(ui, "direction-export", settings.motion, &mut settings.motion_direction, Some((info.width, info.height)));
                             ui.add_enabled_ui(settings.motion != Motion::Off, |ui| {
                                 ui.add(egui::Slider::new(&mut settings.motion_speed, 0.02..=1.0).logarithmic(true).text("speed").custom_formatter(|v, _| format!("{:.1} s a cycle", 1.0 / v)));
                                 ui.add(egui::Slider::new(&mut settings.motion_amount, 0.05..=1.0).text("amount").fixed_decimals(2));
@@ -1235,6 +1335,10 @@ impl App {
                 });
             });
 
+        if setup {
+            self.set_up_camera();
+            return;
+        }
         if new_input {
             if let Some(p) = pick_for_video() {
                 self.start_export(Some(p));
@@ -1252,8 +1356,16 @@ impl App {
             }
             if let Some(output) = dialog.save_file() {
                 let s = &self.settings;
+                let pose = view_pose.filter(|_| d.use_view).unwrap_or_default();
+                // The lens set on the clip's first frame, if that's what's showing.
+                let lens = match (&self.loaded, &d.setup_frame) {
+                    (Some(l), Some(f)) if &l.path == f => Some(l.lens_edit),
+                    _ => d.lens,
+                };
                 let opts = export::Options {
                     motion: s.motion,
+                    direction: s.motion_direction,
+                    pose,
                     speed: s.motion_speed,
                     amount: s.motion_amount,
                     crop: s.crop,
@@ -1261,7 +1373,7 @@ impl App {
                     width: (d.width > 0).then_some(d.width),
                     fps: d.fps,
                     seconds: d.seconds,
-                    lens: d.lens,
+                    lens,
                     start: d.start,
                     end: d.is_clip().then_some(d.end),
                     max_fps: (d.max_fps > 0.0).then_some(d.max_fps),

@@ -45,6 +45,11 @@ the video maker.
   - *Swing* orbits left and right.
   - *Circle*.
   - *Push in*.
+
+  The motion goes around wherever you've put the camera: drag it down a little, and *Side to
+  side* slides along from there. **Direction** sets which way *Side to side* and *Swing*
+  go: left and right, up and down, or diagonal. **Auto**, the default, follows the frame's
+  longer side, so portrait photos and videos move up and down.
 - **Save .ply…** writes the Gaussians as a standard 3DGS file, which other splat viewers
   open.
 
@@ -56,7 +61,7 @@ Settings** toggle, or resized by dragging its edge. It has:
   anywhere and see where the scene breaks down.
 - **Hide what the photo didn't see**: leaves out the smeared splats past the photo's edges.
 - **Background** colour.
-- **Motion** style, speed and amount.
+- **Motion** style, direction, speed and amount.
 - **Lens**: SHARP needs the photo's focal length to get depth right. Diorama reads it from
   EXIF, or guesses 30 mm-equivalent like SHARP's own tool. If a scene looks stretched or
   squashed in depth, set the lens and remake it.
@@ -72,6 +77,13 @@ Settings are remembered.
 - **From a video** (MP4, MOV, MKV, WebM…) or an **animated GIF/WebP**: every frame goes
   through SHARP, and the camera moves across the whole clip. This is slow, not real time:
   about 0.6 s a frame on an RTX 5070 Ti, so a 10-second 30 fps clip takes about 3 minutes.
+
+**Where the camera starts**: with a photo open, the video starts from the main window's view
+by default, so you can set a shot up live and then export it. That means the angle, pan,
+distance and zoom you've set, plus the motion, direction, speed and amount. **Straight on**
+ignores the main view. **Set up the camera…** opens the photo, or a clip's first frame, in
+the main window. Drag, pan and zoom there with the motion playing live, then click **Back
+to Make a video**. For a clip, the same camera position carries through every frame.
 
 For clips, the window plays the part you've picked on a loop. To trim:
 
@@ -104,11 +116,14 @@ diorama photo.jpg --motion side-to-side          # open a photo with the camera 
 diorama export photo.jpg -o photo-3d.mp4 --motion side-to-side --seconds 5
 diorama export clip.mp4 -o clip-3d.mp4 --start 12.5 --end 18 --motion swing --speed 0.3
 diorama export clip.mp4 -o clip-3d.gif --width 480 --max-fps 12
+diorama export portrait.mp4 -o p-3d.mp4 --direction vertical --angle 0,-8   # from a little above
 diorama --export clip.mp4                        # open the video window for a file
 diorama render photo.jpg --ply out.ply           # no window: make the scene, render views to PNG
 ```
 
-`render` also takes `--view yaw,pitch` (repeatable), `--lens mm` and `--crop`.
+`--direction` is `auto`, `horizontal`, `vertical`, `diagonal-up` or `diagonal-down`.
+`--angle YAW,PITCH` starts the camera turned that many degrees from straight on. `render`
+also takes `--view yaw,pitch` (repeatable), `--lens mm` and `--crop`.
 
 ## The model
 

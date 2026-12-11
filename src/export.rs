@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, bail};
 use image::RgbImage;
 
-use crate::camera::{Motion, OrbitCamera};
+use crate::camera::{Direction, Motion, OrbitCamera, Pose};
 use crate::gaussians::Scene;
 use crate::infer::{self, Accelerator, Predictor};
 use crate::render::{DrawOptions, Offscreen};
@@ -21,6 +21,9 @@ use crate::sort;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub motion: Motion,
+    pub direction: Direction,
+    /// Where the camera starts (and moves around), relative to straight on.
+    pub pose: Pose,
     /// Cycles a second.
     pub speed: f32,
     pub amount: f32,
@@ -45,6 +48,8 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             motion: Motion::SideToSide,
+            direction: Direction::Auto,
+            pose: Pose::default(),
             speed: 0.2,
             amount: 0.5,
             crop: true,
@@ -498,7 +503,7 @@ fn run_inner(
         let cycles = if opts.motion == Motion::Off { 0.0 } else { (opts.seconds * opts.speed).round().max(1.0) };
         let seconds = if cycles > 0.0 { cycles / opts.speed } else { opts.seconds };
         let n = (seconds * opts.fps).round().max(1.0) as usize;
-        let cam = OrbitCamera::new(scene.focus_depth(), None);
+        let cam = OrbitCamera::new(scene.focus_depth(), None).with_pose(&opts.pose);
         let positions: Vec<[f32; 3]> = scene.splats.iter().map(|s| s.pos).collect();
         let d = draw(&scene);
         off.renderer.set_scene(&off.device, &scene.splats, &(0..positions.len() as u32).collect::<Vec<_>>());
@@ -508,7 +513,7 @@ fn run_inner(
                 bail!("cancelled");
             }
             let phase = tau * cycles * i as f32 / n as f32;
-            let view = cam.animated(opts.motion, phase, opts.amount).view(size, scene.image_size, scene.focal_px, 1.0);
+            let view = cam.animated(opts.motion, phase, opts.amount, opts.direction.angle(scene.image_size)).view(size, scene.image_size, scene.focal_px, opts.pose.zoom);
             off.renderer.set_order(&off.queue, &sort::sort(&positions, view.position, view.forward));
             let frame = off.render(&view, &d)?;
             progress(Progress { done: i + 1, total: n, frame: &frame, size });
@@ -563,9 +568,9 @@ fn run_inner(
         }
         let scene = predictor.as_mut().unwrap().predict(&photo)?;
         // Keep the first frame's camera, so the motion is smooth even if depth wobbles.
-        let cam = *cam.get_or_insert_with(|| OrbitCamera::new(scene.focus_depth(), None));
+        let cam = *cam.get_or_insert_with(|| OrbitCamera::new(scene.focus_depth(), None).with_pose(&opts.pose));
         let phase = tau * opts.speed * i as f32 / fps;
-        let view = cam.animated(opts.motion, phase, opts.amount).view(size, scene.image_size, scene.focal_px, 1.0);
+        let view = cam.animated(opts.motion, phase, opts.amount, opts.direction.angle(scene.image_size)).view(size, scene.image_size, scene.focal_px, opts.pose.zoom);
         let positions: Vec<[f32; 3]> = scene.splats.iter().map(|s| s.pos).collect();
         let order = sort::sort(&positions, view.position, view.forward);
         off.renderer.replace_scene(&off.device, &off.queue, &scene.splats, &order);
