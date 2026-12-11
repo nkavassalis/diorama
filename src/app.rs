@@ -644,6 +644,14 @@ struct ExportDialog {
     thumbs: [Option<egui::TextureHandle>; 2],
     thumb_tx: Sender<(usize, egui::ColorImage)>,
     thumb_rx: Receiver<(usize, egui::ColorImage)>,
+    /// The trimmed part, playing on a loop: frames so far, their rate, which request.
+    loop_frames: Vec<egui::TextureHandle>,
+    loop_fps: f32,
+    loop_gen: u64,
+    loop_cancel: Option<Arc<AtomicBool>>,
+    loop_tx: Sender<(u64, egui::ColorImage)>,
+    loop_rx: Receiver<(u64, egui::ColorImage)>,
+    loop_started: Instant,
     running: Option<Arc<AtomicBool>>,
     progress: (usize, usize),
     started: Instant,
@@ -654,9 +662,10 @@ impl ExportDialog {
     fn new(input: PathBuf, lens: Option<f32>, ctx: &egui::Context) -> ExportDialog {
         let info = export::probe(&input).map_err(|e| format!("{e:#}"));
         let (thumb_tx, thumb_rx) = channel();
+        let (loop_tx, loop_rx) = channel();
         let end = info.as_ref().map_or(0.0, |i| i.duration);
         let gif = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-        let d = ExportDialog {
+        let mut d = ExportDialog {
             input,
             info,
             start: 0.0,
@@ -670,6 +679,13 @@ impl ExportDialog {
             thumbs: [None, None],
             thumb_tx,
             thumb_rx,
+            loop_frames: Vec::new(),
+            loop_fps: 12.0,
+            loop_gen: 0,
+            loop_cancel: None,
+            loop_tx,
+            loop_rx,
+            loop_started: Instant::now(),
             running: None,
             progress: (0, 0),
             started: Instant::now(),
@@ -678,8 +694,36 @@ impl ExportDialog {
         d.request_thumb(0, ctx);
         if d.is_clip() {
             d.request_thumb(1, ctx);
+            d.request_loop(ctx);
         }
         d
+    }
+
+    /// (Re)starts loading the looping preview of start..end.
+    fn request_loop(&mut self, ctx: &egui::Context) {
+        let Ok(info) = self.info.clone() else { return };
+        if let Some(c) = self.loop_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.loop_gen += 1;
+        self.loop_frames.clear();
+        self.loop_started = Instant::now();
+        let span = (self.end - self.start).max(0.05);
+        // Up to 15 frames a second, and at most about 240 frames.
+        self.loop_fps = info.fps.min(15.0).min(240.0 / span).max(1.0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.loop_cancel = Some(cancel.clone());
+        let (path, tx, ctx, generation, start, end, fps) = (self.input.clone(), self.loop_tx.clone(), ctx.clone(), self.loop_gen, self.start, self.end, self.loop_fps);
+        std::thread::spawn(move || {
+            let r = export::preview(&path, &info, start, end, (480, 300), fps, &cancel, &mut |img| {
+                let ci = egui::ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+                ctx.request_repaint();
+                tx.send((generation, ci)).is_ok()
+            });
+            if let Err(e) = r {
+                log::warn!("preview: {e:#}");
+            }
+        });
     }
 
     fn is_clip(&self) -> bool {
@@ -696,7 +740,7 @@ impl ExportDialog {
         let t = if which == 0 { self.start } else { (self.end - 0.05).max(self.start) };
         let (path, tx, ctx) = (self.input.clone(), self.thumb_tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            if let Ok(img) = export::thumbnail(&path, &info, t, 320) {
+            if let Ok(img) = export::thumbnail(&path, &info, t, (240, 160)) {
                 let ci = egui::ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
                 let _ = tx.send((which, ci));
                 ctx.request_repaint();
@@ -708,7 +752,7 @@ impl ExportDialog {
     fn estimate(&self, speed: f32) -> (usize, f32) {
         let Ok(info) = &self.info else { return (0, 0.0) };
         if info.is_clip() {
-            let fps = if self.max_fps > 0.0 { info.fps.min(self.max_fps) } else { info.fps };
+            let fps = export::clip_fps(info, (self.max_fps > 0.0).then_some(self.max_fps));
             let n = ((self.end - self.start).max(0.0) * fps).round() as usize;
             (n, n as f32 * 0.7)
         } else {
@@ -745,6 +789,12 @@ impl App {
         let Some(d) = &mut self.export else { return };
         while let Ok((i, img)) = d.thumb_rx.try_recv() {
             d.thumbs[i] = Some(ctx.load_texture(format!("export-thumb-{i}"), img, egui::TextureOptions::LINEAR));
+        }
+        while let Ok((generation, img)) = d.loop_rx.try_recv() {
+            if generation == d.loop_gen {
+                let n = d.loop_frames.len();
+                d.loop_frames.push(ctx.load_texture(format!("export-loop-{n}"), img, egui::TextureOptions::LINEAR));
+            }
         }
         let mut open = true;
         let mut go = false;
@@ -787,19 +837,35 @@ impl App {
                     if r1.changed() && d.end < d.start {
                         d.start = d.end;
                     }
-                    if r0.drag_stopped() || (r0.changed() && !r0.dragged()) {
+                    let (done0, done1) = (r0.drag_stopped() || (r0.changed() && !r0.dragged()), r1.drag_stopped() || (r1.changed() && !r1.dragged()));
+                    if done0 {
                         d.request_thumb(0, ctx);
                     }
-                    if r1.drag_stopped() || (r1.changed() && !r1.dragged()) {
+                    if done1 {
                         d.request_thumb(1, ctx);
                     }
+                    if done0 || done1 {
+                        d.request_loop(ctx);
+                    }
+                    // The trimmed part, on a loop (over what's loaded so far).
+                    ui.vertical_centered(|ui| {
+                        if d.loop_frames.is_empty() {
+                            ui.add_space(40.0);
+                            ui.spinner();
+                            ui.add_space(40.0);
+                        } else {
+                            let i = (d.loop_started.elapsed().as_secs_f32() * d.loop_fps) as usize % d.loop_frames.len();
+                            ui.add(egui::Image::new(&d.loop_frames[i]).max_height(300.0).max_width(480.0));
+                            ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / d.loop_fps));
+                        }
+                    });
                     ui.horizontal(|ui| {
                         for (i, label) in ["Start", "End"].iter().enumerate() {
                             ui.vertical(|ui| {
                                 ui.label(*label);
                                 match &d.thumbs[i] {
                                     Some(t) => {
-                                        ui.add(egui::Image::new(t).max_width(250.0));
+                                        ui.add(egui::Image::new(t).max_width(160.0).max_height(120.0));
                                     }
                                     None => {
                                         ui.spinner();
@@ -913,6 +979,9 @@ impl App {
         });
 
         if let Some(p) = new_input {
+            if let Some(c) = self.export.as_ref().and_then(|d| d.loop_cancel.as_ref()) {
+                c.store(true, Ordering::Relaxed);
+            }
             self.export = Some(ExportDialog::new(p, None, ctx));
             return;
         }
@@ -951,8 +1020,10 @@ impl App {
             }
         }
         if !open {
-            if let Some(c) = self.export.as_ref().and_then(|d| d.running.as_ref()) {
-                c.store(true, Ordering::Relaxed);
+            if let Some(d) = &self.export {
+                for c in [&d.running, &d.loop_cancel].into_iter().flatten() {
+                    c.store(true, Ordering::Relaxed);
+                }
             }
             self.export = None;
         }

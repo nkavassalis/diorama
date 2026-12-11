@@ -184,17 +184,17 @@ pub fn probe(path: &Path) -> Result<Info> {
         }
         let j: serde_json::Value = serde_json::from_slice(&out.stdout)?;
         let st = j["streams"].get(0).context("no video stream")?;
-        let (mut w, mut h) = (st["width"].as_u64().unwrap_or(0) as u32, st["height"].as_u64().unwrap_or(0) as u32);
-        let rotation = st["side_data_list"].as_array().and_then(|l| l.iter().find_map(|s| s["rotation"].as_f64())).unwrap_or(0.0);
-        if (rotation.abs() as i64) % 180 == 90 {
-            std::mem::swap(&mut w, &mut h);
-        }
+        // The size as ffmpeg delivers frames: turned the way the file says (phones store
+        // portrait video as landscape plus a rotation, in more than one way).
+        let (w, h) = decoded_size(path)?;
         let rate = |v: &serde_json::Value| -> Option<f32> {
             let (n, d) = v.as_str()?.split_once('/')?;
             let (n, d): (f32, f32) = (n.parse().ok()?, d.parse().ok()?);
             (d > 0.0 && n > 0.0).then_some(n / d)
         };
-        let fps = rate(&st["avg_frame_rate"]).or_else(|| rate(&st["r_frame_rate"])).unwrap_or(30.0);
+        // The average rate counts the frames really there; with variable frame rate the
+        // nominal one can be far higher. Over 60 isn't worth making 3D frame by frame.
+        let fps = rate(&st["avg_frame_rate"]).or_else(|| rate(&st["r_frame_rate"])).unwrap_or(30.0).clamp(1.0, 60.0);
         let duration = j["format"]["duration"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0.0);
         if w == 0 || h == 0 {
             bail!("couldn't tell the size of {}", path.display());
@@ -211,9 +211,41 @@ pub fn probe(path: &Path) -> Result<Info> {
     Ok(Info { kind: Kind::Still, width: w, height: h, fps: 0.0, duration: 0.0 })
 }
 
+/// The size of a video's frames as ffmpeg decodes them (rotation applied), from the first
+/// frame's PPM header.
+fn decoded_size(path: &Path) -> Result<(u32, u32)> {
+    let ffmpeg = need_tool("ffmpeg", "Reading video")?;
+    let out = quiet(Command::new(ffmpeg).args(["-v", "error"]))
+        .arg("-i")
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "ppm", "-"])
+        .output()
+        .context("running ffmpeg")?;
+    // "P6\n<w> <h>\n255\n"
+    let head = String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(64)]).into_owned();
+    let mut it = head.split_ascii_whitespace();
+    if it.next() != Some("P6") {
+        bail!("ffmpeg couldn't decode {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let w: u32 = it.next().and_then(|v| v.parse().ok()).context("bad frame size")?;
+    let h: u32 = it.next().and_then(|v| v.parse().ok()).context("bad frame size")?;
+    Ok((w, h))
+}
+
+/// A size that fits in `max` (keeping `w`×`h`'s shape), even.
+fn fit(w: u32, h: u32, max: (u32, u32)) -> (u32, u32) {
+    let s = (max.0 as f32 / w as f32).min(max.1 as f32 / h as f32).min(1.0);
+    (((w as f32 * s).round() as u32).max(2) & !1, ((h as f32 * s).round() as u32).max(2) & !1)
+}
+
+/// The frame rate a clip is processed at: its own, or less.
+pub fn clip_fps(info: &Info, max_fps: Option<f32>) -> f32 {
+    max_fps.map_or(info.fps, |m| info.fps.min(m))
+}
+
 /// A small frame of a clip at `t` seconds (or the image), `width` wide, for previews.
-pub fn thumbnail(path: &Path, info: &Info, t: f32, width: u32) -> Result<RgbImage> {
-    let height = ((width as f32 * info.height as f32 / info.width as f32).round() as u32).max(2) & !1;
+pub fn thumbnail(path: &Path, info: &Info, t: f32, max: (u32, u32)) -> Result<RgbImage> {
+    let (width, height) = fit(info.width, info.height, max);
     let img = match info.kind {
         Kind::Video => {
             let ffmpeg = need_tool("ffmpeg", "Reading video")?;
@@ -237,6 +269,40 @@ pub fn thumbnail(path: &Path, info: &Info, t: f32, width: u32) -> Result<RgbImag
         Kind::Ply => bail!("no preview for a .ply"),
     };
     Ok(image::imageops::resize(&img, width, height, image::imageops::FilterType::Triangle))
+}
+
+/// Low-resolution frames of a clip from `start` to `end`, fitting in `max`, at `fps`, for a
+/// looping preview: `send` gets each one (and returns false to stop). Stops when `cancel` is set.
+pub fn preview(path: &Path, info: &Info, start: f32, end: f32, max: (u32, u32), fps: f32, cancel: &AtomicBool, send: &mut dyn FnMut(RgbImage) -> bool) -> Result<()> {
+    let (w, h) = fit(info.width, info.height, max);
+    match info.kind {
+        Kind::Video => {
+            let ffmpeg = need_tool("ffmpeg", "Reading video")?;
+            let mut cmd = Command::new(ffmpeg);
+            quiet(&mut cmd).args(["-v", "error", "-ss", &format!("{start:.3}"), "-t", &format!("{:.3}", (end - start).max(0.05)), "-i"]).arg(path);
+            cmd.args(["-an", "-vf", &format!("fps={fps},scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+            let child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("running ffmpeg")?;
+            let mut src = Source::Video { child, width: w, height: h };
+            while let Some(f) = src.next()? {
+                if cancel.load(Ordering::Relaxed) || !send(f) {
+                    break;
+                }
+            }
+        }
+        Kind::Animated => {
+            let frames = animated_frames(path)?.context("not animated")?;
+            let n = ((end - start) * fps).round().max(1.0) as usize;
+            for i in 0..n {
+                let t = start + i as f32 / fps;
+                let f = &frames.iter().rev().find(|f| f.0 <= t + 1e-4).unwrap_or(&frames[0]).1;
+                if cancel.load(Ordering::Relaxed) || !send(image::imageops::resize(f, w, h, image::imageops::FilterType::Triangle)) {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Where frames come from.
@@ -431,18 +497,16 @@ fn run_inner(
     if end <= start {
         bail!("the end ({end:.2}s) must come after the start ({start:.2}s)");
     }
-    let fps = opts.max_fps.map_or(info.fps, |m| info.fps.min(m));
+    let fps = clip_fps(&info, opts.max_fps);
     let total = ((end - start) * fps).round().max(1.0) as usize;
     let (mut source, audio) = match info.kind {
         Kind::Video => {
             let ffmpeg = need_tool("ffmpeg", "Reading video")?;
             let mut cmd = Command::new(ffmpeg);
             quiet(&mut cmd).args(["-v", "error", "-ss", &format!("{start:.3}"), "-t", &format!("{:.3}", end - start), "-i"]).arg(input);
-            let mut vf = format!("scale={}:{}", info.width, info.height);
-            if opts.max_fps.is_some_and(|m| m < info.fps) {
-                vf = format!("fps={fps},{vf}");
-            }
-            cmd.args(["-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+            // Always resample to a fixed rate: raw output would otherwise be padded to the
+            // nominal rate, which for variable-frame-rate video can be many more frames.
+            cmd.args(["-an", "-vf", &format!("fps={fps},scale={}:{}", info.width, info.height), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
             let child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("running ffmpeg")?;
             (Source::Video { child, width: info.width, height: info.height }, Some((input, start, end - start)))
         }
@@ -482,6 +546,11 @@ fn run_inner(
         sink.write(off.render(&view, &draw(&scene))?, size)?;
         i += 1;
         progress(i, total.max(i));
+        if i >= total + 2 {
+            // Rounding at the ends gives a frame either way; more means something's off.
+            log::warn!("stopping at {i} frames (expected {total})");
+            break;
+        }
     }
     if i == 0 {
         bail!("no frames between {start:.2}s and {end:.2}s");
