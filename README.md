@@ -26,6 +26,7 @@ On an RTX 5070 Ti, a photo becomes a scene in about half a second, and a frame d
   classic 3D-photo look), *Swing* (orbits left and right), *Circle*, or *Push in*. Set its
   speed and amount under **Settings**.
 - **Save .ply…** writes the Gaussians as a standard 3DGS file (other splat viewers open it).
+- **Export video…** makes a video with the camera moving (below).
 
 SHARP only sees what the photo shows, so by default the camera stays near where the photo was
 taken: up to 20° left or right (12° up or down), and not too far in, out or sideways.
@@ -40,6 +41,35 @@ taken: up to 20° left or right (12° up or down), and not too far in, out or si
   squashed in depth, set the lens and remake it.
 
 Settings are remembered.
+
+## Exporting video
+
+**Export video…** renders the camera motion to an MP4 or GIF:
+
+- From a **photo** (or `.ply`): one scene, with the camera looping. The length is rounded to
+  whole cycles of the motion, so the video loops cleanly. This takes seconds.
+- From a **video** (MP4, MOV, MKV, WebM…) or an **animated GIF/WebP**: every frame goes
+  through SHARP, and the camera moves across the whole clip. This isn't real time: about
+  0.6 s a frame on an RTX 5070 Ti, so a 10-second 30 fps clip takes about 3 minutes.
+  **Trim** sets the start and end, with a preview of the frame at each, so only the part
+  you want gets processed. You can also process at fewer frames a second. MP4 output
+  keeps the clip's sound.
+
+GIF works on its own. MP4 output and video input need [ffmpeg](https://ffmpeg.org): on the
+PATH, or `ffmpeg.exe` and `ffprobe.exe` next to `diorama.exe`.
+
+Each frame is made on its own, so depth can wobble slightly from frame to frame. The camera
+keeps the first frame's distance, so the motion itself stays smooth.
+
+From the command line:
+
+```sh
+diorama export photo.jpg -o photo-3d.mp4 --motion side-to-side --seconds 5
+diorama export clip.mp4 -o clip-3d.mp4 --start 12.5 --end 18 --motion swing --speed 0.3
+diorama export clip.mp4 -o clip-3d.gif --width 480 --max-fps 12
+```
+
+`diorama --export clip.mp4` opens the export window for a file.
 
 From the command line, `diorama photo.jpg --motion side-to-side` opens a photo with the
 camera moving. `diorama render photo.jpg --ply out.ply` makes the scene without a window and

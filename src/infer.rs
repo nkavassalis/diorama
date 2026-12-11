@@ -200,6 +200,12 @@ fn providers(a: Accelerator, cache: &Path) -> Vec<ExecutionProviderDispatch> {
 /// Loads a photo: applies its EXIF orientation, reads its focal length (35 mm equivalent;
 /// 30 mm if it has none, like SHARP) unless `lens_mm` is given, and resizes it for the model.
 pub fn load_photo(path: &Path, lens_mm: Option<f32>) -> Result<Photo> {
+    let rgb = decode_image(path)?;
+    Ok(photo_from_rgb(&rgb, lens_mm, focal_35mm(path)))
+}
+
+/// An image file as RGB, turned the way its EXIF says.
+pub fn decode_image(path: &Path) -> Result<image::RgbImage> {
     use image::ImageDecoder;
     let reader = image::ImageReader::open(path)
         .with_context(|| format!("opening {}", path.display()))?
@@ -208,16 +214,20 @@ pub fn load_photo(path: &Path, lens_mm: Option<f32>) -> Result<Photo> {
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).with_context(|| format!("decoding {}", path.display()))?;
     img.apply_orientation(orientation);
-    let rgb = img.to_rgb8();
-    let (width, height) = rgb.dimensions();
-    let exif = focal_35mm(path);
-    let f_35 = lens_mm.or(exif).unwrap_or(30.0);
-    let focal_px = f_35 * ((width as f32).powi(2) + (height as f32).powi(2)).sqrt() / (36.0f32.powi(2) + 24.0f32.powi(2)).sqrt();
-    let input = resize_for_model(rgb.as_raw(), width as usize, height as usize);
-    Ok(Photo { width, height, focal_px, lens_mm: f_35, lens_from_exif: lens_mm.is_none() && exif.is_some(), input })
+    Ok(img.to_rgb8())
 }
 
-fn focal_35mm(path: &Path) -> Option<f32> {
+/// A frame ready for the model: the lens is `lens_mm`, else `exif_mm`, else 30 mm
+/// (35 mm-equivalent).
+pub fn photo_from_rgb(rgb: &image::RgbImage, lens_mm: Option<f32>, exif_mm: Option<f32>) -> Photo {
+    let (width, height) = rgb.dimensions();
+    let f_35 = lens_mm.or(exif_mm).unwrap_or(30.0);
+    let focal_px = f_35 * ((width as f32).powi(2) + (height as f32).powi(2)).sqrt() / (36.0f32.powi(2) + 24.0f32.powi(2)).sqrt();
+    let input = resize_for_model(rgb.as_raw(), width as usize, height as usize);
+    Photo { width, height, focal_px, lens_mm: f_35, lens_from_exif: lens_mm.is_none() && exif_mm.is_some(), input }
+}
+
+pub fn focal_35mm(path: &Path) -> Option<f32> {
     let file = std::fs::File::open(path).ok()?;
     let exif = exif::Reader::new().read_from_container(&mut std::io::BufReader::new(file)).ok()?;
     let get = |tag| -> Option<f32> {

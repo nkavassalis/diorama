@@ -32,6 +32,7 @@ pub enum Motion {
     /// Slide left and right.
     SideToSide,
     /// Swing around the subject, left and right.
+    #[value(name = "swing", alias = "orbit")]
     Orbit,
     /// A small loop.
     Circle,

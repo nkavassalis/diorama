@@ -4,6 +4,7 @@
 
 mod app;
 mod camera;
+mod export;
 mod gaussians;
 mod infer;
 mod model;
@@ -21,7 +22,7 @@ use eframe::egui_wgpu;
 use camera::{Motion, OrbitCamera};
 use gaussians::Scene;
 use infer::{Accelerator, Predictor};
-use render::{DrawOptions, SplatRenderer};
+use render::DrawOptions;
 
 const BACKGROUND: [f32; 3] = [0.003, 0.003, 0.004];
 
@@ -39,6 +40,9 @@ struct Cli {
     /// Start with the camera moving (side-to-side, orbit, circle, push-in, off).
     #[arg(long)]
     motion: Option<Motion>,
+    /// Open the export window for this video, animation or photo.
+    #[arg(long, value_name = "FILE")]
+    export: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -72,6 +76,44 @@ enum Command {
         #[arg(long)]
         crop: bool,
     },
+    /// Make a video with the camera moving: from a photo or .ply (a loop), or from a video or
+    /// animated GIF, every frame through SHARP. Writes .mp4 (needs ffmpeg) or .gif.
+    Export {
+        input: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long, default_value = "side-to-side")]
+        motion: Motion,
+        /// Cycles a second.
+        #[arg(long, default_value_t = 0.2)]
+        speed: f32,
+        /// 0..1 of the motion's range.
+        #[arg(long, default_value_t = 0.5)]
+        amount: f32,
+        /// Output width (default: the source's, up to 1280).
+        #[arg(long)]
+        width: Option<u32>,
+        /// For a photo: frames a second and length (rounded to whole motion cycles).
+        #[arg(long, default_value_t = 30.0)]
+        fps: f32,
+        #[arg(long, default_value_t = 5.0)]
+        seconds: f32,
+        /// For a clip: use from here (seconds)…
+        #[arg(long, default_value_t = 0.0)]
+        start: f32,
+        /// …to here (seconds).
+        #[arg(long)]
+        end: Option<f32>,
+        /// For a clip: at most this many frames a second.
+        #[arg(long)]
+        max_fps: Option<f32>,
+        /// Lens, in mm (35 mm-equivalent).
+        #[arg(long)]
+        lens: Option<f32>,
+        /// Keep the smeared edges past the photo's frame.
+        #[arg(long)]
+        no_crop: bool,
+    },
     /// Download the SHARP model into the data folder.
     FetchModel {
         /// Accept the Apple Machine Learning Research Model License (non-commercial research
@@ -91,6 +133,41 @@ fn main() -> std::process::ExitCode {
             headless(&cli, input, out, width, views, ply.as_deref(), repeat, bench, lens, crop)
         }
         Some(Command::FetchModel { accept_license }) => fetch_model(accept_license),
+        Some(Command::Export { ref input, ref out, motion, speed, amount, width, fps, seconds, start, end, max_fps, lens, no_crop }) => {
+            let opts = export::Options {
+                motion,
+                speed,
+                amount,
+                crop: !no_crop,
+                width,
+                fps,
+                seconds,
+                lens,
+                start,
+                end,
+                max_fps,
+                ..Default::default()
+            };
+            let mut predictor = None;
+            let t = Instant::now();
+            let last = std::cell::Cell::new(Instant::now());
+            export::run(
+                input,
+                out,
+                &opts,
+                &mut predictor,
+                cli.model.as_deref(),
+                cli.accel,
+                &|done, total| {
+                    if last.get().elapsed().as_secs_f32() > 2.0 || done == total {
+                        last.set(Instant::now());
+                        log::info!("frame {done}/{total} ({:.1}s)", t.elapsed().as_secs_f32());
+                    }
+                },
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .map(|()| log::info!("wrote {} in {:.1}s", out.display(), t.elapsed().as_secs_f32()))
+        }
         None => gui(cli),
     };
     match result {
@@ -160,54 +237,24 @@ fn headless(cli: &Cli, input: &Path, out: &Path, width: u32, views: &[String], p
         log::info!("saved {}", p.display());
     }
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))?;
-    log::info!("rendering on {} ({:?})", adapter.get_info().name, adapter.get_info().backend);
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: render::limits(&adapter),
-        ..Default::default()
-    }))?;
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = SplatRenderer::new(&device, format);
     let (iw, ih) = scene.image_size;
     let height = (width as f32 * ih as f32 / iw as f32).round() as u32;
+    let mut off = render::Offscreen::new((width, height))?;
+    log::info!("rendering on {}", off.adapter);
     let positions: Vec<[f32; 3]> = scene.splats.iter().map(|s| s.pos).collect();
     let mut cam = OrbitCamera::new(scene.focus_depth(), None);
     let v0 = cam.view((width, height), scene.image_size, scene.focal_px, 1.0);
-    renderer.set_scene(&device, &scene.splats, &sort::sort(&positions, v0.position, v0.forward));
-
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let target_view = target.create_view(&Default::default());
-    let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: row as u64 * height as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    off.renderer.set_scene(&off.device, &scene.splats, &sort::sort(&positions, v0.position, v0.forward));
 
     if bench > 0 {
-        renderer.set_order(&queue, &sort::sort(&positions, v0.position, v0.forward));
         let mut run = |n: u32| -> Result<f64> {
             let t = Instant::now();
             for _ in 0..n {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                renderer.draw(&device, &queue, &mut encoder, &v0, &opts);
-                queue.submit([encoder.finish()]);
+                let mut encoder = off.device.create_command_encoder(&Default::default());
+                off.renderer.draw(&off.device, &off.queue, &mut encoder, &v0, &opts);
+                off.queue.submit([encoder.finish()]);
             }
-            device.poll(wgpu::PollType::wait_indefinitely())?;
+            off.device.poll(wgpu::PollType::wait_indefinitely())?;
             Ok(t.elapsed().as_secs_f64() * 1e3 / n as f64)
         };
         run(3)?;
@@ -220,43 +267,10 @@ fn headless(cli: &Cli, input: &Path, out: &Path, width: u32, views: &[String], p
         cam.orbit(yaw.trim().parse::<f32>()?.to_radians(), pitch.trim().parse::<f32>()?.to_radians());
         let view = cam.view((width, height), scene.image_size, scene.focal_px, 1.0);
         let t = Instant::now();
-        renderer.set_order(&queue, &sort::sort(&positions, view.position, view.forward));
+        off.renderer.set_order(&off.queue, &sort::sort(&positions, view.position, view.forward));
         let t_sort = t.elapsed();
-        let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.draw(&device, &queue, &mut encoder, &view, &opts);
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            renderer.composite(&mut pass);
-        }
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) },
-            },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        );
-        queue.submit([encoder.finish()]);
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-        device.poll(wgpu::PollType::wait_indefinitely())?;
+        let pixels = off.render(&view, &opts)?;
         let t_draw = t.elapsed() - t_sort;
-        let pixels: Vec<u8> = {
-            let data = buffer.slice(..).get_mapped_range()?;
-            (0..height as usize).flat_map(|y| data[y * row as usize..][..width as usize * 4].to_vec()).collect()
-        };
-        buffer.unmap();
         let path = PathBuf::from(format!("{}-{n}.png", out.display()));
         image::save_buffer(&path, &pixels, width, height, image::ExtendedColorType::Rgba8)?;
         log::info!("view {v}: sort {:.1} ms, draw {:.1} ms -> {}", t_sort.as_secs_f64() * 1e3, t_draw.as_secs_f64() * 1e3, path.display());
@@ -279,7 +293,7 @@ fn gui(cli: Cli) -> Result<()> {
         wgpu_options: egui_wgpu::WgpuConfiguration { wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup), ..Default::default() },
         ..Default::default()
     };
-    eframe::run_native("Diorama", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, cli.file, cli.model, cli.accel, cli.motion)))))
+    eframe::run_native("Diorama", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, cli.file, cli.model, cli.accel, cli.motion, cli.export)))))
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 

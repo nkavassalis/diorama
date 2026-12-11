@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
@@ -12,6 +13,7 @@ use crate::gaussians::{Scene, srgb_to_linear};
 use crate::infer::{self, Accelerator, Predictor};
 use crate::render::{DrawOptions, SplatRenderer};
 use crate::sort::{self, Sorter};
+use crate::export::{self, Info};
 use crate::{is_ply, make_scene, model};
 
 const RESEARCH_NOTICE: &str = "For non-commercial research use only: the SHARP model is Apple's, under the Apple Machine Learning Research Model License.";
@@ -63,6 +65,7 @@ enum Job {
     /// A photo (with a lens override, 35 mm-equivalent) or a .ply.
     Open(PathBuf, Option<f32>),
     Download,
+    Export { input: PathBuf, output: PathBuf, opts: export::Options, cancel: Arc<AtomicBool> },
 }
 
 enum Done {
@@ -70,6 +73,8 @@ enum Done {
     Status(String),
     Progress(u64, u64),
     Downloaded(anyhow::Result<()>),
+    ExportProgress(usize, usize),
+    Exported(PathBuf, anyhow::Result<()>),
 }
 
 /// Makes scenes (and downloads the model) on a background thread, keeping the model loaded.
@@ -95,6 +100,15 @@ fn spawn_worker(model: Option<PathBuf>, accel: Option<Accelerator>, ctx: egui::C
                             }
                         });
                         Done::Downloaded(r)
+                    }
+                    Job::Export { input, output, opts, cancel } => {
+                        let tx = done_tx.clone();
+                        let c = ctx.clone();
+                        let r = export::run(&input, &output, &opts, &mut predictor, model.as_deref(), accel, &|d, t| {
+                            let _ = tx.send(Done::ExportProgress(d, t));
+                            c.request_repaint();
+                        }, &cancel);
+                        Done::Exported(output, r)
                     }
                     Job::Open(path, lens) => {
                         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -157,10 +171,12 @@ pub struct App {
     download: Option<(u64, u64)>,
     show_about: bool,
     show_license: bool,
+    export: Option<ExportDialog>,
+    ctx: egui::Context,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, file: Option<PathBuf>, model: Option<PathBuf>, accel: Option<Accelerator>, motion: Option<Motion>) -> App {
+    pub fn new(cc: &eframe::CreationContext, file: Option<PathBuf>, model: Option<PathBuf>, accel: Option<Accelerator>, motion: Option<Motion>, export: Option<PathBuf>) -> App {
         let rs = cc.wgpu_render_state.as_ref().expect("wgpu backend");
         let renderer = SplatRenderer::new(&rs.device, rs.target_format);
         rs.renderer.write().callback_resources.insert(renderer);
@@ -185,9 +201,14 @@ impl App {
             download: None,
             show_about: false,
             show_license: false,
+            export: None,
+            ctx: cc.egui_ctx.clone(),
         };
         if let Some(f) = file {
             app.open(f, None);
+        }
+        if let Some(f) = export {
+            app.start_export(Some(f));
         }
         app
     }
@@ -244,6 +265,18 @@ impl App {
             match d {
                 Done::Status(s) => self.status = s,
                 Done::Progress(got, total) => self.download = Some((got, total)),
+                Done::ExportProgress(d, t) => {
+                    if let Some(e) = &mut self.export {
+                        e.progress = (d, t);
+                    }
+                }
+                Done::Exported(path, r) => {
+                    self.busy = false;
+                    if let Some(e) = &mut self.export {
+                        e.running = None;
+                        e.result = Some(r.map(|()| path.clone()).map_err(|e| format!("{e:#}")));
+                    }
+                }
                 Done::Downloaded(r) => {
                     self.download = None;
                     self.busy = false;
@@ -301,6 +334,9 @@ impl App {
                 }
             });
             ui.toggle_value(&mut self.settings.show_settings, "Settings");
+            if ui.button("Export video…").clicked() {
+                self.start_export(None);
+            }
             if ui.button("About").clicked() {
                 self.show_about = true;
             }
@@ -480,6 +516,7 @@ impl eframe::App for App {
         }
         self.model_dialog(ctx);
         self.about(ctx);
+        self.export_dialog(ctx);
 
         let settings = self.settings.clone();
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -580,5 +617,359 @@ impl egui_wgpu::CallbackTrait for SplatCallback {
     fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
         let r: &SplatRenderer = resources.get().unwrap();
         r.composite(pass);
+    }
+}
+
+// ---------------------------------------------------------------- export
+
+const OUTPUT_WIDTHS: [u32; 6] = [0, 480, 720, 1080, 1280, 1920];
+
+/// The "Export video" window.
+struct ExportDialog {
+    input: PathBuf,
+    info: Result<Info, String>,
+    /// For clips: the part to use (seconds).
+    start: f32,
+    end: f32,
+    /// For photos: length (seconds) and frames a second.
+    seconds: f32,
+    fps: f32,
+    /// For clips: at most this many frames a second (0: as the clip).
+    max_fps: f32,
+    gif: bool,
+    /// 0: the source's (up to 1280).
+    width: u32,
+    lens: Option<f32>,
+    /// Previews of the start and end frames.
+    thumbs: [Option<egui::TextureHandle>; 2],
+    thumb_tx: Sender<(usize, egui::ColorImage)>,
+    thumb_rx: Receiver<(usize, egui::ColorImage)>,
+    running: Option<Arc<AtomicBool>>,
+    progress: (usize, usize),
+    started: Instant,
+    result: Option<Result<PathBuf, String>>,
+}
+
+impl ExportDialog {
+    fn new(input: PathBuf, lens: Option<f32>, ctx: &egui::Context) -> ExportDialog {
+        let info = export::probe(&input).map_err(|e| format!("{e:#}"));
+        let (thumb_tx, thumb_rx) = channel();
+        let end = info.as_ref().map_or(0.0, |i| i.duration);
+        let gif = input.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+        let d = ExportDialog {
+            input,
+            info,
+            start: 0.0,
+            end,
+            seconds: 5.0,
+            fps: 30.0,
+            max_fps: 0.0,
+            gif,
+            width: 0,
+            lens,
+            thumbs: [None, None],
+            thumb_tx,
+            thumb_rx,
+            running: None,
+            progress: (0, 0),
+            started: Instant::now(),
+            result: None,
+        };
+        d.request_thumb(0, ctx);
+        if d.is_clip() {
+            d.request_thumb(1, ctx);
+        }
+        d
+    }
+
+    fn is_clip(&self) -> bool {
+        self.info.as_ref().is_ok_and(|i| i.is_clip())
+    }
+
+    /// Fetches the preview for the start (0) or end (1) frame in the background.
+    fn request_thumb(&self, which: usize, ctx: &egui::Context) {
+        let Ok(info) = self.info.clone() else { return };
+        if info.kind == export::Kind::Ply {
+            return;
+        }
+        // The last frame is just before the end.
+        let t = if which == 0 { self.start } else { (self.end - 0.05).max(self.start) };
+        let (path, tx, ctx) = (self.input.clone(), self.thumb_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Ok(img) = export::thumbnail(&path, &info, t, 320) {
+                let ci = egui::ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw());
+                let _ = tx.send((which, ci));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// How many frames, and roughly how long it'll take.
+    fn estimate(&self, speed: f32) -> (usize, f32) {
+        let Ok(info) = &self.info else { return (0, 0.0) };
+        if info.is_clip() {
+            let fps = if self.max_fps > 0.0 { info.fps.min(self.max_fps) } else { info.fps };
+            let n = ((self.end - self.start).max(0.0) * fps).round() as usize;
+            (n, n as f32 * 0.7)
+        } else {
+            let cycles = (self.seconds * speed).round().max(1.0);
+            let n = (cycles / speed * self.fps).round() as usize;
+            (n, 2.0 + n as f32 * 0.03)
+        }
+    }
+}
+
+fn fmt_time(t: f32) -> String {
+    format!("{}:{:05.2}", (t / 60.0) as u32, t % 60.0)
+}
+
+impl App {
+    /// Opens the export window for `input`, else the scene showing, else asks for a file.
+    fn start_export(&mut self, input: Option<PathBuf>) {
+        let input = input.or_else(|| self.loaded.as_ref().map(|l| l.path.clone())).or_else(|| {
+            rfd::FileDialog::new()
+                .add_filter("Videos, animations, photos", &["mp4", "mov", "m4v", "mkv", "webm", "avi", "gif", "webp", "jpg", "jpeg", "png", "tif", "tiff", "bmp", "ply"])
+                .pick_file()
+        });
+        let Some(input) = input else { return };
+        // The lens set for this photo, if it's the one showing.
+        let lens = self.loaded.as_ref().filter(|l| l.path == input).and_then(|l| l.scene.lens.map(|_| l.lens_edit));
+        if !is_ply(&input) && !self.have_model() {
+            self.ask_for_model(None);
+            return;
+        }
+        self.export = Some(ExportDialog::new(input, lens, &self.ctx));
+    }
+
+    fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.export else { return };
+        while let Ok((i, img)) = d.thumb_rx.try_recv() {
+            d.thumbs[i] = Some(ctx.load_texture(format!("export-thumb-{i}"), img, egui::TextureOptions::LINEAR));
+        }
+        let mut open = true;
+        let mut go = false;
+        let mut new_input = None;
+        let settings = &mut self.settings;
+        egui::Window::new("Export video").open(&mut open).collapsible(false).resizable(false).default_width(560.0).show(ctx, |ui| {
+            let running = d.running.is_some();
+            ui.add_enabled_ui(!running, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(d.input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).strong());
+                    if ui.small_button("Choose…").clicked() {
+                        new_input = rfd::FileDialog::new()
+                            .add_filter("Videos, animations, photos", &["mp4", "mov", "m4v", "mkv", "webm", "avi", "gif", "webp", "jpg", "jpeg", "png", "tif", "tiff", "bmp", "ply"])
+                            .pick_file();
+                    }
+                });
+                let info = match &d.info {
+                    Ok(i) => i.clone(),
+                    Err(e) => {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                        return;
+                    }
+                };
+                if info.is_clip() {
+                    ui.label(format!("{}×{}, {:.2} s at {:.0} frames a second", info.width, info.height, info.duration, info.fps));
+                } else {
+                    ui.label(format!("{}×{} {}", info.width, info.height, if info.kind == export::Kind::Ply { "scene" } else { "photo" }));
+                }
+                ui.add_space(6.0);
+
+                if info.is_clip() {
+                    ui.heading("Trim");
+                    let dur = info.duration.max(0.01);
+                    let step = 1.0 / info.fps.max(1.0) as f64;
+                    let r0 = ui.add(egui::Slider::new(&mut d.start, 0.0..=dur).step_by(step).text("start").custom_formatter(|v, _| fmt_time(v as f32)));
+                    let r1 = ui.add(egui::Slider::new(&mut d.end, 0.0..=dur).step_by(step).text("end").custom_formatter(|v, _| fmt_time(v as f32)));
+                    if r0.changed() && d.start > d.end {
+                        d.end = d.start;
+                    }
+                    if r1.changed() && d.end < d.start {
+                        d.start = d.end;
+                    }
+                    if r0.drag_stopped() || (r0.changed() && !r0.dragged()) {
+                        d.request_thumb(0, ctx);
+                    }
+                    if r1.drag_stopped() || (r1.changed() && !r1.dragged()) {
+                        d.request_thumb(1, ctx);
+                    }
+                    ui.horizontal(|ui| {
+                        for (i, label) in ["Start", "End"].iter().enumerate() {
+                            ui.vertical(|ui| {
+                                ui.label(*label);
+                                match &d.thumbs[i] {
+                                    Some(t) => {
+                                        ui.add(egui::Image::new(t).max_width(250.0));
+                                    }
+                                    None => {
+                                        ui.spinner();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Frames a second");
+                        egui::ComboBox::from_id_salt("max-fps")
+                            .selected_text(if d.max_fps > 0.0 { format!("{:.0}", d.max_fps) } else { format!("as the clip ({:.0})", info.fps) })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut d.max_fps, 0.0, format!("as the clip ({:.0})", info.fps));
+                                for f in [30.0, 24.0, 15.0, 12.0] {
+                                    if f < info.fps {
+                                        ui.selectable_value(&mut d.max_fps, f, format!("{f:.0}"));
+                                    }
+                                }
+                            });
+                    });
+                } else {
+                    if let Some(t) = &d.thumbs[0] {
+                        ui.add(egui::Image::new(t).max_width(250.0));
+                    }
+                    ui.add(egui::Slider::new(&mut d.seconds, 1.0..=30.0).suffix(" s").text("length (whole cycles, so it loops)"));
+                    ui.horizontal(|ui| {
+                        ui.label("Frames a second");
+                        for f in [24.0, 30.0, 60.0] {
+                            ui.selectable_value(&mut d.fps, f, format!("{f:.0}"));
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.heading("Camera");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("export-motion").selected_text(settings.motion.label()).show_ui(ui, |ui| {
+                        for m in Motion::ALL {
+                            ui.selectable_value(&mut settings.motion, m, m.label());
+                        }
+                    });
+                    if settings.motion == Motion::Off {
+                        ui.label(egui::RichText::new("the camera won't move").weak());
+                    }
+                });
+                ui.add(egui::Slider::new(&mut settings.motion_speed, 0.02..=1.0).logarithmic(true).text("speed").custom_formatter(|v, _| format!("{:.1} s a cycle", 1.0 / v)));
+                ui.add(egui::Slider::new(&mut settings.motion_amount, 0.05..=1.0).text("amount").fixed_decimals(2));
+                ui.checkbox(&mut settings.crop, "Hide what the photo didn't see");
+
+                ui.add_space(6.0);
+                ui.heading("Output");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut d.gif, false, "MP4");
+                    ui.selectable_value(&mut d.gif, true, "GIF");
+                    ui.separator();
+                    egui::ComboBox::from_id_salt("width")
+                        .selected_text(if d.width == 0 { format!("{} wide", info.width.min(1280)) } else { format!("{} wide", d.width) })
+                        .show_ui(ui, |ui| {
+                            for w in OUTPUT_WIDTHS {
+                                let label = if w == 0 { format!("as the source ({})", info.width.min(1280)) } else { format!("{w}") };
+                                ui.selectable_value(&mut d.width, w, label);
+                            }
+                        });
+                });
+                if !d.gif && export::tool("ffmpeg").is_none() {
+                    ui.colored_label(ui.visuals().warn_fg_color, "MP4 needs ffmpeg (ffmpeg.org, or ffmpeg.exe next to diorama.exe). GIF works without it.");
+                }
+                if d.gif && d.width == 0 && info.width > 720 {
+                    ui.label(egui::RichText::new("Tip: GIFs get big; 480 or 720 wide is plenty.").small().weak());
+                }
+            });
+
+            ui.add_space(8.0);
+            let (frames, secs) = d.estimate(settings.motion_speed);
+            if let Some(cancel) = &d.running {
+                let (done, total) = d.progress;
+                let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                let elapsed = d.started.elapsed().as_secs_f32();
+                let left = if done > 0 { elapsed / done as f32 * (total - done) as f32 } else { secs };
+                ui.add(egui::ProgressBar::new(frac).text(format!("frame {done} of {total}, about {:.0} s left", left)));
+                if ui.button("Cancel").clicked() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                match &d.result {
+                    Some(Ok(path)) => {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Saved {}", path.display()));
+                            if ui.small_button("Show in folder").clicked() {
+                                show_in_folder(path);
+                            }
+                        });
+                    }
+                    Some(Err(e)) if e.contains("cancelled") => {
+                        ui.label("Cancelled.");
+                    }
+                    Some(Err(e)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, e);
+                    }
+                    None => {}
+                }
+                ui.horizontal(|ui| {
+                    let ok = d.info.is_ok() && frames > 0 && !self.busy;
+                    if ui.add_enabled(ok, egui::Button::new("Export…")).clicked() {
+                        go = true;
+                    }
+                    ui.label(egui::RichText::new(format!("{frames} frames, about {}", if secs < 90.0 { format!("{secs:.0} s") } else { format!("{:.0} min", secs / 60.0) })).weak());
+                });
+            }
+        });
+
+        if let Some(p) = new_input {
+            self.export = Some(ExportDialog::new(p, None, ctx));
+            return;
+        }
+        if go {
+            let d = self.export.as_mut().unwrap();
+            let ext = if d.gif { "gif" } else { "mp4" };
+            let name = format!("{}-3d.{ext}", d.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "diorama".into()));
+            let dir = d.input.parent().map(|p| p.to_path_buf());
+            let mut dialog = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]).set_file_name(name);
+            if let Some(dir) = dir {
+                dialog = dialog.set_directory(dir);
+            }
+            if let Some(output) = dialog.save_file() {
+                let s = &self.settings;
+                let opts = export::Options {
+                    motion: s.motion,
+                    speed: s.motion_speed,
+                    amount: s.motion_amount,
+                    crop: s.crop,
+                    background: s.background.map(|c| srgb_to_linear(c as f32 / 255.0)),
+                    width: (d.width > 0).then_some(d.width),
+                    fps: d.fps,
+                    seconds: d.seconds,
+                    lens: d.lens,
+                    start: d.start,
+                    end: d.is_clip().then_some(d.end),
+                    max_fps: (d.max_fps > 0.0).then_some(d.max_fps),
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                d.running = Some(cancel.clone());
+                d.progress = (0, d.estimate(s.motion_speed).0);
+                d.started = Instant::now();
+                d.result = None;
+                self.busy = true;
+                let _ = self.jobs.send(Job::Export { input: d.input.clone(), output, opts, cancel });
+            }
+        }
+        if !open {
+            if let Some(c) = self.export.as_ref().and_then(|d| d.running.as_ref()) {
+                c.store(true, Ordering::Relaxed);
+            }
+            self.export = None;
+        }
+    }
+}
+
+fn show_in_folder(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer").arg(format!("/select,{}", path.display())).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(dir) = path.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
 }

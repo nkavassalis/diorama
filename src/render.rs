@@ -32,8 +32,7 @@ struct GpuScene {
     order: wgpu::Buffer,
     bind: wgpu::BindGroup,
     count: u32,
-    // Kept alive for the bind group.
-    _splats: wgpu::Buffer,
+    splats: wgpu::Buffer,
 }
 
 struct Target {
@@ -178,7 +177,7 @@ impl SplatRenderer {
         let splat_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("splats"),
             contents: bytemuck::cast_slice(splats),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let order_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("order"),
@@ -194,7 +193,22 @@ impl SplatRenderer {
                 wgpu::BindGroupEntry { binding: 2, resource: order_buf.as_entire_binding() },
             ],
         });
-        self.scene = Some(GpuScene { order: order_buf, bind, count: splats.len() as u32, _splats: splat_buf });
+        self.scene = Some(GpuScene { order: order_buf, bind, count: splats.len() as u32, splats: splat_buf });
+    }
+
+    /// Like [`Self::set_scene`], but writes into the current buffers when the size matches
+    /// (as it does for every frame of a video).
+    pub fn replace_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, splats: &[Splat], order: &[u32]) {
+        match &self.scene {
+            Some(s) if s.count as usize == splats.len() => {
+                queue.write_buffer(&s.splats, 0, bytemuck::cast_slice(splats));
+                queue.write_buffer(&s.order, 0, bytemuck::cast_slice(order));
+            }
+            _ => {
+                self.scene = None;
+                self.set_scene(device, splats, order);
+            }
+        }
     }
 
     pub fn clear_scene(&mut self) {
@@ -292,5 +306,106 @@ pub fn limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
         max_buffer_size: a.max_buffer_size,
         max_texture_dimension_2d: a.max_texture_dimension_2d.min(16384),
         ..wgpu::Limits::default()
+    }
+}
+
+/// Rendering without a window, into images: for exports and the `render` command.
+pub struct Offscreen {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub renderer: SplatRenderer,
+    pub adapter: String,
+    size: (u32, u32),
+    target: wgpu::Texture,
+    target_view: wgpu::TextureView,
+    buffer: wgpu::Buffer,
+    row: u32,
+}
+
+impl Offscreen {
+    pub fn new(size: (u32, u32)) -> anyhow::Result<Offscreen> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))?;
+        let info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("diorama offscreen"),
+            required_limits: limits(&adapter),
+            ..Default::default()
+        }))?;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let renderer = SplatRenderer::new(&device, format);
+        let (width, height) = size;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: row as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Ok(Offscreen {
+            device,
+            queue,
+            renderer,
+            adapter: format!("{} ({:?})", info.name, info.backend),
+            size,
+            target,
+            target_view,
+            buffer,
+            row,
+        })
+    }
+
+    /// Draws `view` (which should be at [`Self::size`]) and reads it back as RGBA rows.
+    pub fn render(&mut self, view: &View, opts: &DrawOptions) -> anyhow::Result<Vec<u8>> {
+        let (width, height) = self.size;
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.renderer.draw(&self.device, &self.queue, &mut encoder, view, opts);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.renderer.composite(&mut pass);
+        }
+        encoder.copy_texture_to_buffer(
+            self.target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.buffer,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.row), rows_per_image: Some(height) },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+        self.buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        let pixels = {
+            let data = self.buffer.slice(..).get_mapped_range()?;
+            (0..height as usize).flat_map(|y| data[y * self.row as usize..][..width as usize * 4].to_vec()).collect()
+        };
+        self.buffer.unmap();
+        Ok(pixels)
     }
 }
