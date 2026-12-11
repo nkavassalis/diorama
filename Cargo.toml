@@ -1,0 +1,37 @@
+[package]
+name = "diorama"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Drop in a photo, get a 3D scene you can tilt and move (Apple's SHARP model, ONNX Runtime, wgpu)"
+default-run = "diorama"
+
+[features]
+default = []
+cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
+directml = ["ort/directml"]
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.37"
+env_logger = "0.11"
+glam = { version = "0.30", features = ["bytemuck"] }
+half = { version = "2", features = ["bytemuck"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
+kamadak-exif = "0.6"
+log = "0.4"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "copy-dylibs", "api-31"] }
+pollster = "0.4"
+rayon = "1"
+rfd = "0.15"
+wgpu = "30"
+
+[profile.release]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3

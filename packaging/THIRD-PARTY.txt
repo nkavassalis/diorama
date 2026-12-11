@@ -1,0 +1,21 @@
+Diorama includes or uses the following third-party software and models.
+
+ONNX Runtime (onnxruntime_providers_*.dll, and linked into diorama.exe)
+  Copyright (c) Microsoft Corporation. MIT License.
+  https://github.com/microsoft/onnxruntime
+
+DirectML (DirectML.dll)
+  Copyright (c) Microsoft Corporation. Redistributed under the Microsoft DirectML license.
+  https://www.nuget.org/packages/Microsoft.AI.DirectML
+
+Rust crates (wgpu, egui/eframe, winit, glam, image, rayon, ort, and their dependencies)
+  MIT and/or Apache-2.0 licensed; see each crate's license at https://crates.io.
+
+NVIDIA CUDA, cuDNN and TensorRT (not included; fetch-gpu-runtime.ps1 downloads them on request)
+  NVIDIA's license agreements apply to those files.
+
+SHARP (the model; not included)
+  Apple Machine Learning Research Model is licensed under the Apple Machine Learning
+  Research Model License Agreement. The model weights may be used for non-commercial
+  research purposes only. Diorama runs an ONNX conversion of the model, unchanged in what
+  it computes, apart from running in float16. https://github.com/apple-aiml-research/ml-sharp
