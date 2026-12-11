@@ -1,7 +1,7 @@
 ---
 license: other
 license_name: apple-amlr
-license_link: LICENSE
+license_link: https://huggingface.co/nkavassalis/sharp-onnx/blob/main/LICENSE
 library_name: onnx
 pipeline_tag: image-to-3d
 tags:
@@ -19,7 +19,7 @@ about 1.2 million 3D Gaussians out, in a single forward pass. Original code and 
 [apple-aiml-research/ml-sharp](https://github.com/apple-aiml-research/ml-sharp).
 
 **Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research
-Model License Agreement.** See [LICENSE](LICENSE). It allows use for non-commercial scientific
+Model License Agreement.** See [LICENSE](https://huggingface.co/nkavassalis/sharp-onnx/blob/main/LICENSE). It allows use for non-commercial scientific
 research only: not commercial use, product development, or use in a commercial product or
 service. These files are a Model Derivative under that license and carry the same terms.
 
