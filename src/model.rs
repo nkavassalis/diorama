@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 /// Where the files are: `DIORAMA_MODEL_URL` overrides it (a folder URL).
-pub const REPO: &str = "OWNER/sharp-onnx";
+pub const REPO: &str = "nkavassalis/sharp-onnx";
 
 pub struct ModelFile {
     pub name: &'static str,

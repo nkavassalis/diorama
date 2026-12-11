@@ -51,7 +51,7 @@ The SHARP weights come under Apple's
 [research license](https://github.com/apple-aiml-research/ml-sharp/blob/main/LICENSE_MODEL)
 (non-commercial research use only), so they aren't in Diorama's download. The first time you
 open a photo, Diorama shows that license. If you accept it, Diorama downloads the model from
-[Hugging Face](https://huggingface.co/OWNER/sharp-onnx): an ONNX conversion of Apple's
+[Hugging Face](https://huggingface.co/nkavassalis/sharp-onnx): an ONNX conversion of Apple's
 weights in float16, 1.3 GB, checked against its SHA-256. From the command line,
 `diorama fetch-model --accept-license` does the same.
 
