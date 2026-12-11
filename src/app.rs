@@ -506,7 +506,8 @@ impl App {
                 if ui.button("Model license…").clicked() {
                     self.show_license = true;
                 }
-                ui.hyperlink_to("Source", "https://github.com/apple-aiml-research/ml-sharp");
+                ui.hyperlink_to("Diorama on GitHub", env!("CARGO_PKG_REPOSITORY"));
+                ui.hyperlink_to("SHARP", "https://github.com/apple-aiml-research/ml-sharp");
             });
             ui.add_space(4.0);
             ui.label(egui::RichText::new("Also built on ONNX Runtime, DirectML, wgpu and egui; see licenses\\THIRD-PARTY.txt.").small());

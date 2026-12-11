@@ -3,6 +3,7 @@ name = "diorama"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/nkavassalis/diorama"
 description = "Drop in a photo, get a 3D scene you can tilt and move (Apple's SHARP model, ONNX Runtime, wgpu)"
 default-run = "diorama"
 
