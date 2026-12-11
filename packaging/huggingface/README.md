@@ -25,8 +25,9 @@ service. These files are a Model Derivative under that license and carry the sam
 
 This conversion isn't made, endorsed or supported by Apple.
 
-It's packaged for Diorama, an open-source viewer that
-downloads it after you accept the license.
+It's packaged for [Diorama](https://github.com/nkavassalis/diorama), a fun open-source research
+project: a native Windows app that turns a photo (or every frame of a video) into a 3D scene
+you can tilt and move. Diorama downloads these files after you accept the license.
 
 ## Changes from Apple's release (disclosure of modifications)
 
