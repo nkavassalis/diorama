@@ -5,6 +5,7 @@ struct Uniforms {
     view: mat4x4<f32>,      // world -> camera (OpenCV axes: x right, y down, z forward)
     focal: vec2<f32>,       // pixels
     viewport: vec2<f32>,    // pixels
+    frame: vec4<f32>,       // x/z, y/z limits of the photo; z = 1: hide what's outside
 };
 
 struct Splat {
@@ -32,6 +33,13 @@ fn vs_splat(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) ->
     var out: SplatOut;
     out.pos = vec4<f32>(0.0, 0.0, 2.0, 1.0); // culled unless set below
     let s = splats[order[ii]];
+    if u.frame.z > 0.5 {
+        // Outside what the photo saw (the scene is in the photo's camera frame).
+        let q = s.pos.xy / max(s.pos.z, 1e-6);
+        if s.pos.z <= 0.0 || abs(q.x) > u.frame.x || abs(q.y) > u.frame.y {
+            return out;
+        }
+    }
     let p = (u.view * vec4<f32>(s.pos, 1.0)).xyz;
     if p.z < 0.01 {
         return out;

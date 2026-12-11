@@ -52,6 +52,9 @@ pub struct Photo {
     pub width: u32,
     pub height: u32,
     pub focal_px: f32,
+    /// The lens it was taken with, 35 mm-equivalent, and whether that came from EXIF.
+    pub lens_mm: f32,
+    pub lens_from_exif: bool,
     /// [3, SIZE, SIZE], sRGB in 0..1.
     pub input: Vec<f32>,
 }
@@ -195,8 +198,8 @@ fn providers(a: Accelerator, cache: &Path) -> Vec<ExecutionProviderDispatch> {
 }
 
 /// Loads a photo: applies its EXIF orientation, reads its focal length (35 mm equivalent;
-/// 30 mm if it has none, like SHARP), and resizes it for the model.
-pub fn load_photo(path: &Path) -> Result<Photo> {
+/// 30 mm if it has none, like SHARP) unless `lens_mm` is given, and resizes it for the model.
+pub fn load_photo(path: &Path, lens_mm: Option<f32>) -> Result<Photo> {
     use image::ImageDecoder;
     let reader = image::ImageReader::open(path)
         .with_context(|| format!("opening {}", path.display()))?
@@ -207,10 +210,11 @@ pub fn load_photo(path: &Path) -> Result<Photo> {
     img.apply_orientation(orientation);
     let rgb = img.to_rgb8();
     let (width, height) = rgb.dimensions();
-    let f_35 = focal_35mm(path).unwrap_or(30.0);
+    let exif = focal_35mm(path);
+    let f_35 = lens_mm.or(exif).unwrap_or(30.0);
     let focal_px = f_35 * ((width as f32).powi(2) + (height as f32).powi(2)).sqrt() / (36.0f32.powi(2) + 24.0f32.powi(2)).sqrt();
     let input = resize_for_model(rgb.as_raw(), width as usize, height as usize);
-    Ok(Photo { width, height, focal_px, input })
+    Ok(Photo { width, height, focal_px, lens_mm: f_35, lens_from_exif: lens_mm.is_none() && exif.is_some(), input })
 }
 
 fn focal_35mm(path: &Path) -> Option<f32> {
@@ -294,5 +298,6 @@ pub fn find_model(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     c.push(PathBuf::from("sharp.onnx"));
     c.push(data_dir().join("sharp.onnx"));
-    c.into_iter().find(|p| p.exists())
+    // Both files: the weights come separately and are downloaded last.
+    c.into_iter().find(|p| p.exists() && p.with_file_name("sharp.onnx.data").exists())
 }

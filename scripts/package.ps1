@@ -44,7 +44,7 @@ foreach ($dll in Get-ChildItem "$dir\*.dll") {
 Copy-Item scripts\fetch-gpu-runtime.ps1 $dir
 Copy-Item README.md $dir
 Copy-Item LICENSE-MIT, LICENSE-APACHE "$dir\licenses\"
-Copy-Item packaging\THIRD-PARTY.txt "$dir\licenses\"
+Copy-Item packaging\THIRD-PARTY.txt, packaging\LICENSE_MODEL.txt "$dir\licenses\"
 
 $zip = Join-Path $Out "Diorama-$version-windows-x64.zip"
 if (Test-Path $zip) { Remove-Item $zip }

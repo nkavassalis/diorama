@@ -14,7 +14,7 @@ Rust crates (wgpu, egui/eframe, winit, glam, image, rayon, ort, and their depend
 NVIDIA CUDA, cuDNN and TensorRT (not included; fetch-gpu-runtime.ps1 downloads them on request)
   NVIDIA's license agreements apply to those files.
 
-SHARP (the model; not included)
+SHARP (the model; not included, downloaded on request; license in LICENSE_MODEL.txt)
   Apple Machine Learning Research Model is licensed under the Apple Machine Learning
   Research Model License Agreement. The model weights may be used for non-commercial
   research purposes only. Diorama runs an ONNX conversion of the model, unchanged in what

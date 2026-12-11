@@ -25,6 +25,9 @@ pub struct Scene {
     /// The photo's size and focal length in pixels: the view that matches it.
     pub image_size: (u32, u32),
     pub focal_px: f32,
+    /// For scenes made from a photo: the lens used (35 mm-equivalent) and whether it was
+    /// the photo's own (EXIF).
+    pub lens: Option<(f32, bool)>,
 }
 
 fn pack_color(rgb: [f32; 3]) -> [u32; 2] {
@@ -77,7 +80,7 @@ impl Scene {
                 }
             })
             .collect();
-        Scene { splats, image_size, focal_px }
+        Scene { splats, image_size, focal_px, lens: None }
     }
 
     /// Distance to look at when orbiting: a low percentile of depth, so the subject
@@ -202,7 +205,7 @@ impl Scene {
         // Without SHARP's metadata, guess a view: a 30 mm-equivalent lens on a 4:3 photo.
         let image_size = image_size.unwrap_or((1600, 1200));
         let focal_px = focal.unwrap_or(30.0 * 2000.0 / 43.27);
-        Ok(Scene { splats, image_size, focal_px })
+        Ok(Scene { splats, image_size, focal_px, lens: None })
     }
 
     /// Writes a standard 3DGS .ply (sRGB colours in degree-0 SH, log scales, (w,x,y,z)

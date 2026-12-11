@@ -14,6 +14,18 @@ struct Uniforms {
     view: [[f32; 4]; 4],
     focal: [f32; 2],
     viewport: [f32; 2],
+    /// x/z and y/z limits of the photo's frame, and 1 to hide what's outside it.
+    frame: [f32; 4],
+}
+
+/// How to draw, beyond the view.
+#[derive(Clone, Copy, Debug)]
+pub struct DrawOptions {
+    /// Linear RGB.
+    pub background: [f32; 3],
+    /// Hide splats outside the photo's frame, as seen from where it was taken: the photo's
+    /// width/(2·focal) and height/(2·focal).
+    pub crop: Option<[f32; 2]>,
 }
 
 struct GpuScene {
@@ -198,7 +210,8 @@ impl SplatRenderer {
     }
 
     /// Draws the scene for `view` into the float target (sized to the view).
-    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, view: &View, background: [f32; 3]) {
+    pub fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, view: &View, opts: &DrawOptions) {
+        let background = opts.background;
         let size = (view.size.0.max(1), view.size.1.max(1));
         if self.target.as_ref().is_none_or(|t| t.size != size) {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -226,6 +239,10 @@ impl SplatRenderer {
             view: view.view.to_cols_array_2d(),
             focal: [view.focal, view.focal],
             viewport: [size.0 as f32, size.1 as f32],
+            frame: match opts.crop {
+                Some([x, y]) => [x, y, 1.0, 0.0],
+                None => [0.0, 0.0, 0.0, 0.0],
+            },
         };
         queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
         let target = self.target.as_ref().unwrap();

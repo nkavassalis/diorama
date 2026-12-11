@@ -2,6 +2,11 @@
 
 Drop in a photo and get a 3D scene you can tilt, orbit and move through.
 
+> **For non-commercial research use only.** Diorama's own code is open source (MIT or
+> Apache-2.0), but the 3D scenes come from Apple's SHARP model, whose license allows
+> non-commercial scientific research only: not commercial use, products or services. Using
+> Diorama means using the model under that license. Diorama isn't made or endorsed by Apple.
+
 Diorama runs Apple's [SHARP](https://github.com/apple-aiml-research/ml-sharp) model, which
 turns one photo into about 1.2 million 3D Gaussians in a single pass. It then draws them in
 real time with a small Gaussian-splat renderer. It's a native Rust app: ONNX Runtime for the
@@ -14,27 +19,46 @@ On an RTX 5070 Ti, a photo becomes a scene in about half a second, and a frame d
 ## Using it
 
 - Drop a photo (JPEG, PNG, WebP, TIFF, BMP) on the window, or use **Open…**. A 3DGS `.ply`
-  opens too.
+  opens too. The first time, Diorama offers to download the model (below).
 - **Drag** to tilt and orbit. **Right- or middle-drag** to pan. **Scroll** to move in and
   out. **Ctrl+scroll** to zoom the lens. **Double-click** resets the view.
-- **Wiggle** moves the view gently by itself, for a 3D-photo effect.
+- **Motion** animates the camera, on a loop: *Side to side* (slides left and right, the
+  classic 3D-photo look), *Swing* (orbits left and right), *Circle*, or *Push in*. Set its
+  speed and amount under **Settings**.
 - **Save .ply…** writes the Gaussians as a standard 3DGS file (other splat viewers open it).
 
-SHARP only sees what the photo shows. Views within about 20° of the original look good;
-further round, you see the edges of the scene.
+SHARP only sees what the photo shows, so by default the camera stays near where the photo was
+taken: up to 20° left or right (12° up or down), and not too far in, out or sideways.
+**Settings** has:
 
-The photo's EXIF focal length is used when it has one (30 mm-equivalent otherwise), like
-SHARP's own tool.
+- **Stay near the photo's viewpoint** and **max tilt** (5–45°). Untick it to fly anywhere.
+- **Hide what the photo didn't see**: leaves out the smeared splats past the photo's edges.
+- **Background** colour.
+- **Motion** style, speed and amount.
+- **Lens**: SHARP needs the photo's focal length to get depth right. Diorama reads it from
+  EXIF, or guesses 30 mm-equivalent like SHARP's own tool. If a scene looks stretched or
+  squashed in depth, set the lens and remake it.
 
-From the command line, `diorama photo.jpg` opens a photo. `diorama render photo.jpg --ply out.ply`
-makes the scene without a window and renders a few views to PNG.
+Settings are remembered.
+
+From the command line, `diorama photo.jpg --motion side-to-side` opens a photo with the
+camera moving. `diorama render photo.jpg --ply out.ply` makes the scene without a window and
+renders a few views to PNG (`--view yaw,pitch`, `--lens mm`, `--crop`).
 
 ## The model
 
 The SHARP weights come under Apple's
-[research license](https://github.com/apple-aiml-research/ml-sharp/blob/main/LICENSE_MODEL),
-which only allows non-commercial research use. Diorama doesn't include them. To make the
-model file once, in Python, with ml-sharp installed:
+[research license](https://github.com/apple-aiml-research/ml-sharp/blob/main/LICENSE_MODEL)
+(non-commercial research use only), so they aren't in Diorama's download. The first time you
+open a photo, Diorama shows that license. If you accept it, Diorama downloads the model from
+[Hugging Face](https://huggingface.co/OWNER/sharp-onnx): an ONNX conversion of Apple's
+weights in float16, 1.3 GB, checked against its SHA-256. From the command line,
+`diorama fetch-model --accept-license` does the same.
+
+It goes in `%LOCALAPPDATA%\Diorama` (`~/.local/share/diorama` on Linux). Diorama also finds
+`sharp.onnx` and `sharp.onnx.data` next to `diorama.exe`, or wherever `--model` says.
+
+To make the model yourself instead, in Python, with ml-sharp installed:
 
 ```sh
 pip install torch torchvision timm onnx onnxruntime scipy pillow
@@ -44,12 +68,9 @@ python tools/export_onnx.py --checkpoint sharp_2572gikvuh.pt --out fp32/sharp.on
 python tools/to_fp16.py fp32/sharp.onnx sharp.onnx
 ```
 
-This takes about 10 minutes on a CPU and writes `sharp.onnx` and `sharp.onnx.data`. Put both next to `diorama.exe`, or in
-`%LOCALAPPDATA%\Diorama` (`~/.local/share/diorama` on Linux). You can also pass `--model path`.
-
-The float16 model takes 1.3 GB on disk and about 6.5 GB of GPU memory while it runs, then
-gives it back. The float32 one (`fp32/sharp.onnx`, which works too) needs about 11 GB and
-is about 1.6x slower. The two give results that look the same.
+This takes about 10 minutes on a CPU. The float16 model uses about 6 GB of GPU memory while it
+runs. The float32 one (`fp32/sharp.onnx`, which works too) needs about 11 GB and is about
+1.6x slower. Their results look the same.
 
 ## GPUs
 
@@ -79,8 +100,9 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1                    
 
 ## License
 
-Diorama's code is MIT or Apache-2.0, at your option. The SHARP model has its own license
-(above). Third-party notices are in `packaging/THIRD-PARTY.txt`.
+Diorama's code is MIT or Apache-2.0, at your option. The SHARP model has its own license,
+for non-commercial research only (`packaging/LICENSE_MODEL.txt`; the app shows it before
+downloading the model). Third-party notices are in `packaging/THIRD-PARTY.txt`.
 
 Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research
 Model License Agreement.
