@@ -1279,7 +1279,7 @@ impl App {
                             ui.add_space(4.0);
                             let note = |ui: &mut egui::Ui, t: &str| ui.label(egui::RichText::new(t).weak());
                             if !d.gif && export::tool("ffmpeg").is_none() {
-                                ui.colored_label(ui.visuals().warn_fg_color, "MP4 needs ffmpeg (ffmpeg.org, or ffmpeg.exe next to diorama.exe). GIF works without it.");
+                                ui.colored_label(ui.visuals().warn_fg_color, format!("MP4 needs ffmpeg: {}. GIF works without it.", export::FFMPEG_HELP));
                             } else if d.gif {
                                 note(ui, if info.width.min(1280) > 720 && (d.width == 0 || d.width > 720) { "GIFs get big: 480 or 720 wide is plenty. No sound." } else { "GIFs have no sound." });
                             } else if info.kind == export::Kind::Video {

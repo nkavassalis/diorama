@@ -26,7 +26,7 @@ service. These files are a Model Derivative under that license and carry the sam
 This conversion isn't made, endorsed or supported by Apple.
 
 It's packaged for [Diorama](https://github.com/nkavassalis/diorama), a fun open-source research
-project: a native app for Windows and Linux that turns a photo (or every frame of a video)
+project: a native app for Windows, Linux and macOS that turns a photo (or every frame of a video)
 into a 3D scene you can tilt and move. Diorama downloads these files after you accept the license.
 
 ## Changes from Apple's release (disclosure of modifications)
@@ -74,5 +74,8 @@ It needs about 6 GB of GPU memory while it runs. Times for one image with ONNX R
 | RTX 5070 Ti (Windows) | DirectML | about 0.5 s |
 | RTX 5070 Ti (Windows) | CUDA 13 | about 0.6 s |
 | DGX Spark, GB10 (Linux, ARM) | CUDA 13 | about 1.35 s |
+| M4 Pro, 64 GB (macOS) | WebGPU (Metal) | about 6.2 s |
+| M4 Pro, 64 GB (macOS) | CPU | about 24 s |
 
-The CUDA provider needs cuDNN 9 as well as the CUDA 13 libraries.
+The CUDA provider needs cuDNN 9 as well as the CUDA 13 libraries. On macOS, the Core ML
+provider didn't finish converting the model after 25 minutes (ONNX Runtime 1.31, macOS 27).

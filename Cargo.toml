@@ -12,6 +12,7 @@ default = []
 cuda = ["ort/cuda"]
 tensorrt = ["ort/tensorrt"]
 directml = ["ort/directml"]
+webgpu = ["ort/webgpu"]
 
 [dependencies]
 anyhow = "1"

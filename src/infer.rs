@@ -20,6 +20,8 @@ pub enum Accelerator {
     TensorRt,
     Cuda,
     DirectMl,
+    /// WebGPU (Metal on macOS).
+    WebGpu,
     Cpu,
 }
 
@@ -29,6 +31,7 @@ impl std::fmt::Display for Accelerator {
             Accelerator::TensorRt => "TensorRT",
             Accelerator::Cuda => "CUDA",
             Accelerator::DirectMl => "DirectML",
+            Accelerator::WebGpu => "WebGPU",
             Accelerator::Cpu => "CPU",
         })
     }
@@ -41,8 +44,9 @@ impl std::str::FromStr for Accelerator {
             "tensorrt" | "trt" => Accelerator::TensorRt,
             "cuda" => Accelerator::Cuda,
             "directml" | "dml" => Accelerator::DirectMl,
+            "webgpu" => Accelerator::WebGpu,
             "cpu" => Accelerator::Cpu,
-            _ => anyhow::bail!("unknown accelerator {s} (tensorrt, cuda, directml or cpu)"),
+            _ => anyhow::bail!("unknown accelerator {s} (tensorrt, cuda, directml, webgpu or cpu)"),
         })
     }
 }
@@ -92,6 +96,9 @@ impl Predictor {
                 if cfg!(feature = "cuda") {
                     t.push(Accelerator::Cuda);
                 }
+                if cfg!(feature = "webgpu") {
+                    t.push(Accelerator::WebGpu);
+                }
                 t.push(Accelerator::Cpu);
                 t
             }
@@ -137,7 +144,7 @@ impl Predictor {
         match self.accelerator {
             Accelerator::Cuda | Accelerator::TensorRt => options.set("memory.enable_memory_arena_shrinkage", "gpu:0")?,
             Accelerator::Cpu => options.set("memory.enable_memory_arena_shrinkage", "cpu:0")?,
-            Accelerator::DirectMl => {}
+            Accelerator::DirectMl | Accelerator::WebGpu => {}
         }
         let outputs = self.session.run_with_options(
             ort::inputs![
@@ -196,6 +203,10 @@ fn providers(a: Accelerator, cache: &Path) -> Vec<ExecutionProviderDispatch> {
     #[cfg(feature = "directml")]
     if a == Accelerator::DirectMl {
         list.push(DirectML::default().build().error_on_failure());
+    }
+    #[cfg(feature = "webgpu")]
+    if a == Accelerator::WebGpu {
+        list.push(WebGPU::default().build().error_on_failure());
     }
     list
 }
@@ -290,6 +301,10 @@ pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(d) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(d).join("Diorama");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(d) = std::env::var_os("HOME") {
+        return PathBuf::from(d).join("Library/Application Support/Diorama");
     }
     if let Some(d) = std::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(d).join("diorama");

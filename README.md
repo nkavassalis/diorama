@@ -189,18 +189,29 @@ installs nothing system-wide.
 Without them, or on other GPUs, the model runs on the CPU, which takes a few minutes a
 photo. The drawing runs on any GPU through Vulkan.
 
+On **macOS** (Apple Silicon), Diorama runs the model on the GPU with WebGPU, which works
+through Metal. It needs nothing extra: Dawn, its runtime, comes in the download. Core ML
+was tried too, but it didn't finish converting the model after 25 minutes, so it isn't
+used. The build isn't signed, so the first time, right-click `diorama` and choose Open,
+or run `xattr -dr com.apple.quarantine Diorama` on the unpacked folder. For video, install
+ffmpeg (`brew install ffmpeg`).
+
 | Machine | A photo | A clip frame |
 | --- | --- | --- |
 | RTX 5070 Ti, Windows (DirectML) | about 0.5 s | about 0.6 s |
 | DGX Spark (GB10), Linux (CUDA) | about 1.35 s | about 1.5 s |
+| M4 Pro Mac mini, 64 GB, macOS (WebGPU) | about 6.2 s | about 6.3 s |
+| M4 Pro, CPU only | about 24 s | |
 
-macOS runs it on the CPU for now.
+Times are once the model is warmed up. The first photo after starting takes a little longer.
 
 ## Building
 
 ```sh
 cargo build --release                                   # CPU only (any OS)
 cargo build --release --features cuda                   # Linux, with CUDA
+cargo build --release --features webgpu                 # macOS, on the GPU
+scripts/package-macos.sh                                # macOS .tar.gz for release
 scripts/package-linux.sh                                # Linux .tar.gz for release
 $env:ORT_CUDA_VERSION="13"; cargo build --release --features cuda,tensorrt,directml   # Windows
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1                         # Windows zip for release

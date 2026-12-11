@@ -134,8 +134,17 @@ pub fn tool(name: &str) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(&exe)).find(|p| p.is_file())
 }
 
+/// How to get ffmpeg, for messages.
+pub const FFMPEG_HELP: &str = if cfg!(windows) {
+    "install it (ffmpeg.org), or put ffmpeg.exe and ffprobe.exe next to diorama.exe"
+} else if cfg!(target_os = "macos") {
+    "install it (`brew install ffmpeg`, or ffmpeg.org), or put ffmpeg and ffprobe next to diorama"
+} else {
+    "install it (`sudo apt install ffmpeg` or your distribution's equivalent), or put ffmpeg and ffprobe next to diorama"
+};
+
 fn need_tool(name: &str, why: &str) -> Result<PathBuf> {
-    tool(name).with_context(|| format!("{why} needs ffmpeg: install it (ffmpeg.org) or put ffmpeg.exe and ffprobe.exe next to diorama.exe"))
+    tool(name).with_context(|| format!("{why} needs ffmpeg: {}", FFMPEG_HELP))
 }
 
 /// Hides the console window ffmpeg would otherwise open from the windowed app.
