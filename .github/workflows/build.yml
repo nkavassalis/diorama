@@ -74,7 +74,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag artifacts/* \
             --title "Diorama $GITHUB_REF_NAME: browse a folder with the arrow keys" \
             --notes "Open a photo and walk the folder with **← / →** — every still photo, in alphabetical order. Photos only: videos, animated GIFs and .ply scenes keep their own flow. Folder listings are cached and refresh themselves when the folder changes; the status bar spins while a folder is listed for the first time.
 
