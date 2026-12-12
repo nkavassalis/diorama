@@ -1,0 +1,26 @@
+name: Build packages
+
+# Builds the release and uploads the same zipped folder scripts/package.ps1 makes
+# locally. Runs on pull requests and can be started by hand from the Actions tab
+# (pick the branch) — the zip lands under the run's Artifacts. The SHARP model
+# isn't included (see README: its license is separate).
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package
+        shell: pwsh
+        run: ./scripts/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Diorama-windows-x64
+          path: target/package/Diorama-*-windows-x64.zip
+          if-no-files-found: error

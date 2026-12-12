@@ -1,7 +1,9 @@
 # Diorama
 
 Drop in a photo and get a 3D scene you can tilt, orbit and move through. Or drop in a video
-and get it back with the camera gliding through every frame.
+and get it back with the camera gliding through every frame. That second part is the
+unusual one: a new camera move through ordinary footage, made on a home GPU in minutes (see
+*Videos in 3D*).
 
 > **This is a fun research project, not a product.** It's a weekend-style experiment in
 > running a state-of-the-art research model natively on a home GPU: no support, no
@@ -28,6 +30,28 @@ What it isn't: a polished tool, or a way to use SHARP commercially. SHARP only s
 the photo, so move the camera far and the scene falls apart; that's the model's limit, and
 part of what's interesting about it.
 
+## Videos in 3D
+
+3D-photo effects, like parallax "3D photos" and spatial scenes, usually work on one still
+image. Putting a new camera move into a *moving* video is normally a much bigger job.
+Multi-view or dynamic reconstruction methods (4D Gaussians, dynamic NeRFs) need footage
+where the camera itself moves around the scene, and hours of optimisation per clip.
+
+Diorama takes a much simpler route. Every frame goes through SHARP on its own, in about half
+a second, and becomes a full 3D scene. Then one virtual camera moves across all of them, so
+the camera move is smooth even as the scene changes under it. That works on footage shot
+from one spot, like a phone on a tripod, a locked-off shot or an animated GIF, which those
+methods can't use at all. A 10-second clip takes a few minutes on a gaming GPU, with no
+training, no camera tracking and no cloud. You can set the shot up live on the first frame,
+trim the clip with a looping preview, and keep the sound in sync.
+
+We haven't seen another tool that does this for ordinary video on a home machine. It's a
+side effect of how fast SHARP is, and it's the part of Diorama most worth trying.
+
+What it can't do: each frame is made without knowing about the others, so depth can wobble
+slightly from frame to frame. And the camera can only move as far as one photo's worth of
+3D allows: a gentle slide or swing, not a fly-around.
+
 ## Using it
 
 The window starts with two choices: **Open a photo** or **Make a video**. You can also drop
@@ -40,6 +64,8 @@ the video maker.
   Diorama offers to download the model (see *The model*).
 - **Drag** to tilt and orbit. **Right- or middle-drag** to pan. **Scroll** to move in and
   out. **Ctrl+scroll** to zoom the lens. **Double-click** (or **Reset view**) resets.
+- **← / →** open the previous or next photo (alphabetically, ignoring case) in the current
+  photo's folder — photos only: videos, animated GIFs and `.ply`s keep their own flow.
 - **Motion** animates the camera, on a loop:
   - *Side to side* slides left and right (the classic 3D-photo look).
   - *Swing* orbits left and right.
@@ -75,7 +101,8 @@ Settings are remembered.
 - **From a photo** (or `.ply`): one scene, with the camera looping. The length is rounded
   to whole cycles of the motion, so the video loops cleanly. This takes seconds.
 - **From a video** (MP4, MOV, MKV, WebM…) or an **animated GIF/WebP**: every frame goes
-  through SHARP, and the camera moves across the whole clip. This is slow, not real time:
+  through SHARP, and the camera moves across the whole clip (see *Videos in 3D* for why
+  that's unusual). It isn't real time:
   about 0.6 s a frame on an RTX 5070 Ti, so a 10-second 30 fps clip takes about 3 minutes.
 
 **Where the camera starts**: with a photo open, the video starts from the main window's view
