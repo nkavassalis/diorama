@@ -64,6 +64,8 @@ the video maker.
   Diorama offers to download the model (see *The model*).
 - **Drag** to tilt and orbit. **Right- or middle-drag** to pan. **Scroll** to move in and
   out. **Ctrl+scroll** to zoom the lens. **Double-click** (or **Reset view**) resets.
+- **← / →** open the previous or next photo (alphabetically, ignoring case) in the current
+  photo's folder — photos only: videos, animated GIFs and `.ply`s keep their own flow.
 - **Motion** animates the camera, on a loop:
   - *Side to side* slides left and right (the classic 3D-photo look).
   - *Swing* orbits left and right.

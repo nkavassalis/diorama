@@ -1,6 +1,6 @@
 //! The window: drop a photo, look around the scene, a few settings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -548,6 +548,28 @@ impl eframe::App for App {
         if let Some(p) = dropped.into_iter().next() {
             self.open(p, None);
         }
+        // Arrow keys walk through the photos in the current photo's folder, in
+        // alphabetical order. Not while busy, while the video window is around, while a
+        // text field or drag value has the keyboard, or on a .ply or a clip's setup frame.
+        if !self.busy && self.export.is_none() && self.model_dialog.is_none() && ctx.memory(|m| m.focused().is_none()) {
+            let step = ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    Some(-1isize)
+                } else if i.key_pressed(egui::Key::ArrowRight) {
+                    Some(1isize)
+                } else {
+                    None
+                }
+            });
+            if let Some(step) = step
+                && let Some(l) = &self.loaded
+                && let Some((photos, i)) = l.path.parent().and_then(|dir| photo_strip(dir, &l.path))
+                && let Some(j) = i.checked_add_signed(step).filter(|j| *j < photos.len())
+            {
+                let next = photos[j].clone();
+                self.open(next, None);
+            }
+        }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -869,6 +891,27 @@ const PREVIEW_W: f32 = 520.0;
 const PREVIEW_H: f32 = 300.0;
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "mpg", "mpeg", "ts", "mts", "3gp"];
 const PHOTO_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
+
+/// The still photos in `dir` in alphabetical order (case-insensitive), and where
+/// `current` sits in that list. None if `current` isn't itself a still photo — videos,
+/// animated GIFs/WebPs and .plys have their own flow and don't get arrow-key browsing.
+fn photo_strip(dir: &Path, current: &Path) -> Option<(Vec<PathBuf>, usize)> {
+    let is_photo = |p: &Path| match p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()) {
+        Some(e) => PHOTO_EXTS.contains(&e.as_str()) && !export::is_clip_file(p),
+        None => false,
+    };
+    if !is_photo(current) {
+        return None;
+    }
+    let mut photos: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_file() && is_photo(p)).collect();
+    photos.sort_by(|a, b| {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        name(a).cmp(&name(b))
+    });
+    let here = current.file_name()?;
+    let i = photos.iter().position(|p| p.file_name() == Some(here))?;
+    Some((photos, i))
+}
 
 /// Picks a photo, video, animated GIF or .ply.
 fn pick_any() -> Option<PathBuf> {
@@ -1411,5 +1454,31 @@ fn show_in_folder(path: &std::path::Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(dir) = path.parent() {
         let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photo_strip_walks_the_folder_in_order() {
+        let dir = std::env::temp_dir().join(format!("diorama-photo-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["b.jpg", "A.png", "c.PNG", "notes.txt", "clip.mp4", "scene.ply"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let (photos, i) = photo_strip(&dir, &dir.join("b.jpg")).unwrap();
+        let names: Vec<String> = photos.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["A.png", "b.jpg", "c.PNG"]); // alphabetical, case-insensitive, photos only
+        assert_eq!(i, 1);
+        // The ends have nothing beyond them; the middle does.
+        assert_eq!(photo_strip(&dir, &dir.join("A.png")).map(|(_, i)| i), Some(0));
+        // Not a still photo: no strip.
+        assert!(photo_strip(&dir, &dir.join("clip.mp4")).is_none());
+        assert!(photo_strip(&dir, &dir.join("scene.ply")).is_none());
+        assert!(photo_strip(&dir, &dir.join("notes.txt")).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
