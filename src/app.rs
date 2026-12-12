@@ -185,6 +185,14 @@ pub struct App {
     export: Option<ExportDialog>,
     /// The video window is put away while the camera is set up in the main view.
     export_hidden: bool,
+    /// Arrow-key photo browsing: the last folder listing (folder, its photos in order),
+    /// and a step waiting on a listing in flight (folder, the step asked for). Listings
+    /// run on a background thread: probing webps for animation touches every such file,
+    /// and a cold disk or virus scan can sit on that for seconds.
+    strip_cache: Option<(PathBuf, Vec<PathBuf>)>,
+    strip_want: Option<(PathBuf, isize)>,
+    strip_tx: Sender<(PathBuf, Vec<PathBuf>)>,
+    strip_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
     ctx: egui::Context,
 }
 
@@ -199,6 +207,7 @@ impl App {
             settings.motion = m;
         }
         let (jobs, done) = spawn_worker(model.clone(), accel, cc.egui_ctx.clone());
+        let (strip_tx, strip_rx) = channel();
         let mut app = App {
             jobs,
             done,
@@ -216,6 +225,10 @@ impl App {
             show_license: false,
             export: None,
             export_hidden: false,
+            strip_cache: None,
+            strip_want: None,
+            strip_tx,
+            strip_rx,
             ctx: cc.egui_ctx.clone(),
         };
         if let Some(f) = file {
@@ -248,6 +261,44 @@ impl App {
     fn ask_for_model(&mut self, pending: Option<(PathBuf, bool)>) {
         let accept = self.settings.license_accepted >= model::LICENSE_VERSION;
         self.model_dialog = Some(ModelDialog { pending, accept });
+    }
+
+    /// Takes one arrow-key step through the still photos in `dir`, in alphabetical order.
+    /// Navigates straight away from the cached listing; if this folder hasn't been listed
+    /// yet, lists it on a background thread and takes the step when the listing lands —
+    /// never a filesystem call on the UI thread. An empty cached listing means "checked,
+    /// no photo strip here" (a .ply showing, or no photos in the folder).
+    fn strip_step(&mut self, dir: &Path, step: isize) {
+        if self.busy {
+            return;
+        }
+        let Some(l) = &self.loaded else { return };
+        if l.path.parent() != Some(dir) {
+            return;
+        }
+        let (current, here) = (l.path.clone(), l.path.file_name().map(|n| n.to_os_string()));
+        let Some(here) = here else { return };
+        let next = self.strip_cache.as_ref().filter(|(c, _)| c == dir).and_then(|(_, photos)| {
+            let i = photos.iter().position(|p| p.file_name() == Some(here.as_os_str()))?;
+            photos.get(i.checked_add_signed(step)?).cloned()
+        });
+        if let Some(next) = next {
+            self.open(next, None);
+            return;
+        }
+        if self.strip_cache.as_ref().is_some_and(|(c, _)| c == dir)
+            || self.strip_want.as_ref().is_some_and(|(w, _)| w == dir)
+        {
+            return; // Checked this folder already, or a listing of it is in flight.
+        }
+        self.strip_want = Some((dir.to_path_buf(), step));
+        let (tx, egui_ctx) = (self.strip_tx.clone(), self.ctx.clone());
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let photos = photo_strip(&dir, &current).map(|(p, _)| p).unwrap_or_default();
+            let _ = tx.send((dir, photos));
+            egui_ctx.request_repaint();
+        });
     }
 
     fn show_scene(&mut self, frame: &eframe::Frame, path: PathBuf, scene: Scene) {
@@ -548,6 +599,17 @@ impl eframe::App for App {
         if let Some(p) = dropped.into_iter().next() {
             self.open(p, None);
         }
+        // A folder listing from the background thread: cache it, and take the step the
+        // arrow key asked for while it was in flight.
+        while let Ok((dir, photos)) = self.strip_rx.try_recv() {
+            let wanted = self.strip_want.take().filter(|(w, _)| *w == dir).map(|(_, step)| step);
+            self.strip_cache = Some((dir, photos));
+            if let Some(step) = wanted
+                && let Some(cached) = self.strip_cache.as_ref().map(|(c, _)| c.clone())
+            {
+                self.strip_step(&cached, step);
+            }
+        }
         // Arrow keys walk through the photos in the current photo's folder, in
         // alphabetical order. Not while busy, while the video window is around, while a
         // text field or drag value has the keyboard, or on a .ply or a clip's setup frame.
@@ -562,12 +624,9 @@ impl eframe::App for App {
                 }
             });
             if let Some(step) = step
-                && let Some(l) = &self.loaded
-                && let Some((photos, i)) = l.path.parent().and_then(|dir| photo_strip(dir, &l.path))
-                && let Some(j) = i.checked_add_signed(step).filter(|j| *j < photos.len())
+                && let Some(dir) = self.loaded.as_ref().and_then(|l| l.path.parent()).map(|d| d.to_path_buf())
             {
-                let next = photos[j].clone();
-                self.open(next, None);
+                self.strip_step(&dir, step);
             }
         }
         let now = Instant::now();
