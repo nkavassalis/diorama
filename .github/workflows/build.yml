@@ -1,13 +1,16 @@
 name: Build packages
 
-# Builds the release and uploads the same zipped folder scripts/package.ps1 makes
-# locally. Runs on pull requests and can be started by hand from the Actions tab
-# (pick the branch) — the zip lands under the run's Artifacts. The SHARP model
-# isn't included (see README: its license is separate).
+# Builds the release and uploads the same zipped/tarred folders scripts/package*.{sh,ps1}
+# make locally. Pull requests build Windows (the quick check); pushing a v* tag builds
+# all three platforms and publishes them as a release. Can also be started by hand from
+# the Actions tab (pick the branch) — the archives land under the run's Artifacts. The
+# SHARP model isn't included anywhere (see README: its license is separate).
 
 on:
   workflow_dispatch:
   pull_request:
+  push:
+    tags: ["v*"]
 
 jobs:
   windows:
@@ -24,3 +27,59 @@ jobs:
           name: Diorama-windows-x64
           path: target/package/Diorama-*-windows-x64.zip
           if-no-files-found: error
+
+  linux:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package
+        run: scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Diorama-linux-x86_64
+          path: target/package/Diorama-*-linux-*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package
+        run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Diorama-macos-arm64
+          path: target/package/Diorama-*-macos-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: Diorama-*
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" artifacts/* \
+            --title "Diorama $GITHUB_REF_NAME: browse a folder with the arrow keys" \
+            --notes "Open a photo and walk the folder with **← / →** — every still photo, in alphabetical order. Photos only: videos, animated GIFs and .ply scenes keep their own flow. Folder listings are cached and refresh themselves when the folder changes; the status bar spins while a folder is listed for the first time.
+
+          - **Windows x64**: runs the model with DirectML; CUDA and TensorRT providers included (\`fetch-gpu-runtime.ps1\` brings NVIDIA's DLLs for \`--accel cuda\`).
+          - **Linux x86_64**: CUDA build; run \`fetch-gpu-runtime.sh\` once to fetch cuDNN (no license-compatible way to ship it), or it runs on the CPU.
+          - **macOS Apple Silicon**: the model runs on the GPU through WebGPU (Metal). Unsigned: first time, right-click > Open, or \`xattr -dr com.apple.quarantine Diorama\`.
+
+          The SHARP model (~1.5 GB) downloads on first use; it is Apple's, licensed for non-commercial research only."
