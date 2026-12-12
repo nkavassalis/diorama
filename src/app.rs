@@ -185,14 +185,19 @@ pub struct App {
     export: Option<ExportDialog>,
     /// The video window is put away while the camera is set up in the main view.
     export_hidden: bool,
-    /// Arrow-key photo browsing: the last folder listing (folder, its photos in order),
-    /// and a step waiting on a listing in flight (folder, the step asked for). Listings
-    /// run on a background thread: probing webps for animation touches every such file,
-    /// and a cold disk or virus scan can sit on that for seconds.
-    strip_cache: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Arrow-key photo browsing: the last folder listing (folder, the folder's mtime
+    /// when it was scanned, its photos in order), and a step waiting on a listing in
+    /// flight (folder, the step asked for). Listings run on a background thread: probing
+    /// webps for animation touches every such file, and a cold disk or virus scan can
+    /// sit on that for seconds. A cached listing is trusted only while the folder's
+    /// mtime is unchanged — it moves when entries are added, removed or renamed, on
+    /// Windows, macOS and Linux alike — so an unchanged folder costs one stat per
+    /// keypress, and a changed one gets re-listed. (Network and cloud-synced mounts can
+    /// lag the mtime; worst case a stale strip until the folder is reopened.)
+    strip_cache: Option<(PathBuf, std::time::SystemTime, Vec<PathBuf>)>,
     strip_want: Option<(PathBuf, isize)>,
-    strip_tx: Sender<(PathBuf, Vec<PathBuf>)>,
-    strip_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
+    strip_tx: Sender<(PathBuf, Option<std::time::SystemTime>, Vec<PathBuf>)>,
+    strip_rx: Receiver<(PathBuf, Option<std::time::SystemTime>, Vec<PathBuf>)>,
     ctx: egui::Context,
 }
 
@@ -266,8 +271,9 @@ impl App {
     /// Takes one arrow-key step through the still photos in `dir`, in alphabetical order.
     /// Navigates straight away from the cached listing; if this folder hasn't been listed
     /// yet, lists it on a background thread and takes the step when the listing lands —
-    /// never a filesystem call on the UI thread. An empty cached listing means "checked,
-    /// no photo strip here" (a .ply showing, or no photos in the folder).
+    /// never a filesystem call on the UI thread. Only non-empty listings are cached: an
+    /// empty one means the *current file* isn't a still photo (an animated webp), which
+    /// says nothing about the folder, so the next photo opened there gets listed afresh.
     fn strip_step(&mut self, dir: &Path, step: isize) {
         if self.busy {
             return;
@@ -276,29 +282,42 @@ impl App {
         if l.path.parent() != Some(dir) {
             return;
         }
+        // Cheap extension check first: a .ply showing gets no strip, and we shouldn't
+        // spawn a thread per keypress to find that out.
+        if !l.path.extension().is_some_and(|e| PHOTO_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str())) {
+            return;
+        }
         let (current, here) = (l.path.clone(), l.path.file_name().map(|n| n.to_os_string()));
         let Some(here) = here else { return };
-        let next = self.strip_cache.as_ref().filter(|(c, _)| c == dir).and_then(|(_, photos)| {
+        // The cache is only good while the folder's mtime says nothing moved.
+        let mtime = dir_mtime(dir);
+        let fresh = self.strip_cache.as_ref().filter(|(c, m, _)| c == dir && Some(*m) == mtime);
+        let next = fresh.and_then(|(_, _, photos)| {
             let i = photos.iter().position(|p| p.file_name() == Some(here.as_os_str()))?;
             photos.get(i.checked_add_signed(step)?).cloned()
         });
+        let checked = fresh.is_some() || self.strip_want.as_ref().is_some_and(|(w, _)| w == dir);
         if let Some(next) = next {
             self.open(next, None);
             return;
         }
-        if self.strip_cache.as_ref().is_some_and(|(c, _)| c == dir)
-            || self.strip_want.as_ref().is_some_and(|(w, _)| w == dir)
-        {
+        if checked {
             return; // Checked this folder already, or a listing of it is in flight.
         }
         self.strip_want = Some((dir.to_path_buf(), step));
         let (tx, egui_ctx) = (self.strip_tx.clone(), self.ctx.clone());
         let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
-            let photos = photo_strip(&dir, &current).map(|(p, _)| p).unwrap_or_default();
-            let _ = tx.send((dir, photos));
-            egui_ctx.request_repaint();
-        });
+        std::thread::Builder::new()
+            .name("folder-list".into())
+            .spawn(move || {
+                // The mtime before the scan: if something changes mid-scan, the cached
+                // mtime is the older one and the next keypress re-lists, self-healing.
+                let mtime = dir_mtime(&dir);
+                let photos = photo_strip(&dir, &current).map(|(p, _)| p).unwrap_or_default();
+                let _ = tx.send((dir, mtime, photos));
+                egui_ctx.request_repaint();
+            })
+            .expect("spawning folder-list thread");
     }
 
     fn show_scene(&mut self, frame: &eframe::Frame, path: PathBuf, scene: Scene) {
@@ -438,7 +457,7 @@ impl App {
                     );
                 } else {
                     ui.add(egui::Label::new(&self.status).truncate());
-                    if self.busy {
+                    if self.busy || self.strip_want.is_some() {
                         ui.spinner();
                     }
                 }
@@ -599,15 +618,21 @@ impl eframe::App for App {
         if let Some(p) = dropped.into_iter().next() {
             self.open(p, None);
         }
-        // A folder listing from the background thread: cache it, and take the step the
-        // arrow key asked for while it was in flight.
-        while let Ok((dir, photos)) = self.strip_rx.try_recv() {
-            let wanted = self.strip_want.take().filter(|(w, _)| *w == dir).map(|(_, step)| step);
-            self.strip_cache = Some((dir, photos));
-            if let Some(step) = wanted
-                && let Some(cached) = self.strip_cache.as_ref().map(|(c, _)| c.clone())
-            {
-                self.strip_step(&cached, step);
+        // A folder listing from the background thread: cache it (only a non-empty one —
+        // see strip_step), and take the step the arrow key asked for while it was in
+        // flight. A listing for a folder the user has left doesn't touch the pending
+        // step, which belongs to the folder they're in now.
+        while let Ok((dir, mtime, photos)) = self.strip_rx.try_recv() {
+            let wanted = self.strip_want.as_ref().filter(|(w, _)| *w == dir).map(|(_, step)| *step);
+            let listed = !photos.is_empty() && mtime.is_some();
+            if listed {
+                self.strip_cache = Some((dir.clone(), mtime.unwrap(), photos));
+            }
+            if let Some(step) = wanted {
+                self.strip_want = None;
+                if listed {
+                    self.strip_step(&dir, step);
+                }
             }
         }
         // Arrow keys walk through the photos in the current photo's folder, in
@@ -950,6 +975,12 @@ const PREVIEW_W: f32 = 520.0;
 const PREVIEW_H: f32 = 300.0;
 const VIDEO_EXTS: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "mpg", "mpeg", "ts", "mts", "3gp"];
 const PHOTO_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff"];
+
+/// A folder's modification time: it moves when entries are added, removed or renamed.
+/// None if the folder can't be stat'd (gone, or a filesystem that won't say).
+fn dir_mtime(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(dir).ok().and_then(|md| md.modified().ok())
+}
 
 /// The still photos in `dir` in alphabetical order (case-insensitive), and where
 /// `current` sits in that list. None if `current` isn't itself a still photo — videos,
@@ -1525,6 +1556,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("diorama-photo-strip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        assert!(dir_mtime(&dir).is_some()); // the cache's freshness check needs this to work
         for name in ["b.jpg", "A.png", "c.PNG", "notes.txt", "clip.mp4", "scene.ply"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
@@ -1534,6 +1566,21 @@ mod tests {
         assert_eq!(i, 1);
         // The ends have nothing beyond them; the middle does.
         assert_eq!(photo_strip(&dir, &dir.join("A.png")).map(|(_, i)| i), Some(0));
+        // The cache trusts the folder's mtime, so adding a file must move it. Filesystem
+        // timestamps tick at the kernel clock's granularity (coarser on FAT), so give it
+        // a moment rather than flake — real folders change far slower than this.
+        let m1 = dir_mtime(&dir).unwrap();
+        for n in 0..40 {
+            // A fresh entry each time: writing an existing file doesn't touch the
+            // folder's mtime, and timestamps tick at the kernel clock's granularity
+            // (coarser on FAT), so one write can land in the same tick as m1.
+            std::fs::write(dir.join(format!("extra{n}.jpg")), b"x").unwrap();
+            if dir_mtime(&dir) != Some(m1) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_ne!(dir_mtime(&dir), Some(m1), "adding a file must move the folder's mtime");
         // Not a still photo: no strip.
         assert!(photo_strip(&dir, &dir.join("clip.mp4")).is_none());
         assert!(photo_strip(&dir, &dir.join("scene.ply")).is_none());
